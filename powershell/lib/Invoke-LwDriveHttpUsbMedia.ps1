@@ -134,6 +134,7 @@ function Invoke-LwDriveHttpMediaToVolume {
         [Parameter(Mandatory)][string] $FolderId,
         [Parameter(Mandatory)][string] $Arch,
         [string] $Edition = 'Pro',
+        [switch] $InstallSwmOnly,
         [scriptblock] $OnJsonLine
     )
     if ([string]::IsNullOrWhiteSpace($DestRoot)) { throw 'drive-http: DestRoot is empty' }
@@ -152,6 +153,7 @@ function Invoke-LwDriveHttpMediaToVolume {
         '--edition', (Format-LwDriveHttpWinArg $ed),
         '--disk', ('{0}' -f $DiskNumber)
     )
+    if ($InstallSwmOnly) { $argParts += '--install-swm-only' }
     $warm = $env:LONEWOLF_DRIVE_WARM_MANIFEST
     if (-not [string]::IsNullOrWhiteSpace($warm) -and (Test-Path -LiteralPath $warm)) {
         $argParts += @('--warm-manifest', (Format-LwDriveHttpWinArg $warm))

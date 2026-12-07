@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.0.4",
-    "payloadVersion":  "7.0.10",
+    "launcherVersion":  "7.1.0",
+    "payloadVersion":  "7.1.0",
     "channel":  "release",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,9 +35,22 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/latest.json"
              },
-    "portableSha256":  "9600cfce7a65061f042a542807d3c6dc6ba22b9c010d0afe028d6d8a78e11131",
-    "portableSize":  73233931,
+    "portableSha256":  "2dff4e06755a5e523478f43d7575890a3d76aa3465f280fb43e3788ebde29574",
+    "portableSize":  73246208,
     "changelog":  [
+                      {
+                          "version":  "7.1.0",
+                          "date":  "2026-12-07",
+                          "changes":  [
+                                          "Official release 7.1.0. Launcher, product, and payload are 7.1.0.",
+                                          "Changed",
+                                          "Windows Update: a reoffered update is skipped only when that update is already installed. Cumulative updates already in the Windows image stay hidden. First boot renames the built-in administrator before the update scan.",
+                                          "Hardware check failed: Restart seals and opens Windows setup. Restart to UEFI seals, then opens firmware setup.",
+                                          "Updates splash: the update list stays visible after reboot and while Windows settles. Download progress updates in place. Verifying does not mark unfinished updates completed.",
+                                          "Image Ready: the stick records the Windows image date, cumulative update, and OS build. Quick Update replaces install images when Google Drive Image Ready is newer.",
+                                          "Launcher: winter theme."
+                                      ]
+                      },
                       {
                           "version":  "7.0.10",
                           "date":  "2026-11-04",

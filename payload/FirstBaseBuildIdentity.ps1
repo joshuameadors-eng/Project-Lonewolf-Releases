@@ -74,6 +74,235 @@ function Test-FbStampIsDev {
     return $false
 }
 
+function Get-FbImageVersionStampYmd {
+    param([string] $ImageVersion)
+    if ([string]::IsNullOrWhiteSpace($ImageVersion)) { return '' }
+    if ([string]$ImageVersion -match '(\d{8})T\d{6}Z$') {
+        $d = $Matches[1]
+        return ('{0}-{1}-{2}' -f $d.Substring(0, 4), $d.Substring(4, 2), $d.Substring(6, 2))
+    }
+    return ''
+}
+
+function Compare-FbImageBuildDateYmd {
+    param(
+        [string] $Left = '',
+        [string] $Right = ''
+    )
+    $l = ''
+    $r = ''
+    if ($Left -match '^(\d{4}-\d{2}-\d{2})') { $l = $Matches[1] }
+    if ($Right -match '^(\d{4}-\d{2}-\d{2})') { $r = $Matches[1] }
+    if (-not $l -and -not $r) { return 0 }
+    if (-not $l) { return -1 }
+    if (-not $r) { return 1 }
+    try {
+        $ld = [datetime]::ParseExact($l, 'yyyy-MM-dd', $null)
+        $rd = [datetime]::ParseExact($r, 'yyyy-MM-dd', $null)
+        return [Math]::Sign(($ld - $rd).TotalDays)
+    } catch { return [string]::CompareOrdinal($l, $r) }
+}
+
+function Resolve-FbCanonicalImageBuildDateYmd {
+    param(
+        [string] $ExplicitBuildDate = '',
+        [string] $ImageVersion = '',
+        [string] $UpdatedUtc = ''
+    )
+    $explicitYmd = ''
+    if ($ExplicitBuildDate -match '^(\d{4}-\d{2}-\d{2})') { $explicitYmd = $Matches[1] }
+    $stampYmd = Get-FbImageVersionStampYmd -ImageVersion $ImageVersion
+    $updYmd = ''
+    if (-not [string]::IsNullOrWhiteSpace($UpdatedUtc)) {
+        if ($UpdatedUtc -match '^(\d{4}-\d{2}-\d{2})') { $updYmd = $Matches[1] }
+        else {
+            try {
+                $dt = [datetime]::Parse([string]$UpdatedUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                $updYmd = $dt.ToUniversalTime().ToString('yyyy-MM-dd')
+            } catch {}
+        }
+    }
+    if ($stampYmd -and $updYmd) {
+        try {
+            $stampDay = [datetime]::ParseExact($stampYmd, 'yyyy-MM-dd', $null)
+            $updDay = [datetime]::ParseExact($updYmd, 'yyyy-MM-dd', $null)
+            if ($stampDay -lt $updDay.AddDays(-2)) { $stampYmd = $updYmd }
+        } catch {}
+    }
+    if ($explicitYmd -and $stampYmd) {
+        if ((Compare-FbImageBuildDateYmd -Left $stampYmd -Right $explicitYmd) -gt 0) { return $stampYmd }
+        return $explicitYmd
+    }
+    if ($explicitYmd) { return $explicitYmd }
+    if ($stampYmd) { return $stampYmd }
+    if ($updYmd) { return $updYmd }
+    return ''
+}
+
+function Get-FbDeployIdentityProbeRoots {
+    param([string] $ScriptRoot)
+    $ordered = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($ScriptRoot)) { return @() }
+    $deploy = ([string]$ScriptRoot).TrimEnd('\')
+    $payload = ''
+    try { $payload = [string](Split-Path -Path $deploy -Parent) } catch {}
+    $payload = $payload.TrimEnd('\')
+    $vol = ''
+    if ($payload) {
+        try { $vol = [string](Split-Path -Path $payload -Parent) } catch {}
+        $vol = $vol.TrimEnd('\')
+    }
+    $add = {
+        param($p)
+        if ([string]::IsNullOrWhiteSpace($p)) { return }
+        $p = ([string]$p).TrimEnd('\')
+        if ($p -match '^X:\\?$' -and $deploy -notmatch '^X:\\') { return }
+        foreach ($existing in $ordered) {
+            if ($existing -eq $p) { return }
+        }
+        [void]$ordered.Add($p)
+    }
+    $insertFirst = {
+        param($p)
+        if ([string]::IsNullOrWhiteSpace($p)) { return }
+        $p = ([string]$p).TrimEnd('\')
+        if ($p -match '^X:\\?$' -and $deploy -notmatch '^X:\\') { return }
+        for ($i = 0; $i -lt $ordered.Count; $i++) {
+            if ($ordered[$i] -eq $p) { return }
+        }
+        [void]$ordered.Insert(0, $p)
+    }
+    if ($payload -match '(?i)\\FirstBase$') {
+        & $insertFirst $payload
+        if ($vol) { & $add $vol }
+    } else {
+        if ($payload) {
+            & $add $payload
+            $nested = Join-Path $payload 'FirstBase'
+            if (Test-Path -LiteralPath (Join-Path $nested 'LW_VERSION.json')) {
+                & $insertFirst $nested
+            } elseif (Test-Path -LiteralPath (Join-Path $nested 'WUPayload')) {
+                & $insertFirst $nested
+            }
+        }
+        if ($vol -and $vol -ne $payload) { & $add $vol }
+    }
+    return $ordered.ToArray()
+}
+
+function Get-FbLwVersionStampPathCandidates {
+    param([string[]] $Roots)
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($root in @($Roots)) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        $root = ([string]$root).TrimEnd('\')
+        foreach ($rel in @('FirstBase\LW_VERSION.json', 'LW_VERSION.json')) {
+            $p = Join-Path $root $rel
+            if (-not (Test-Path -LiteralPath $p)) { continue }
+            $dup = $false
+            foreach ($existing in $paths) {
+                if ($existing -eq $p) { $dup = $true; break }
+            }
+            if (-not $dup) { [void]$paths.Add($p) }
+        }
+    }
+    return $paths.ToArray()
+}
+
+function Merge-FbIdentityFromInstallManifest {
+    param(
+        $Info,
+        [string[]] $VolRoots
+    )
+    if (-not $Info) { return }
+    $bestDate = [string]$Info.ImageBuildDate
+    if ($bestDate -match '^(\d{4}-\d{2}-\d{2})') { $bestDate = $Matches[1] } else { $bestDate = '' }
+    $bestIv = [string]$Info.ImageVersion
+    $bestEd = [string]$Info.WindowsEdition
+    # Destage moves the set manifest off the volume root into FirstBase\.
+    # A copy may also sit beside install*.swm under sources\. Read every
+    # location; the newest canonical date wins over a stale LW_VERSION imageBuildDate.
+    $manifestRels = @(
+        'FirstBase\presplit-manifest.json',
+        'presplit-manifest.json',
+        'sources\presplit-manifest.json'
+    )
+    foreach ($root in @($VolRoots)) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        $root = ([string]$root).TrimEnd('\')
+        foreach ($rel in $manifestRels) {
+        $manPath = Join-Path $root $rel
+        if (-not (Test-Path -LiteralPath $manPath)) { continue }
+        try {
+            $mj = Get-Content -LiteralPath $manPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        } catch { continue }
+        $iv = ''
+        $ed = ''
+        $upd = ''
+        try {
+            if ($mj.PSObject.Properties['imageVersion'] -and $mj.imageVersion) { $iv = [string]$mj.imageVersion }
+        } catch {}
+        try {
+            if ($mj.PSObject.Properties['windowsEdition'] -and $mj.windowsEdition) { $ed = [string]$mj.windowsEdition }
+            elseif ($mj.PSObject.Properties['edition'] -and $mj.edition) { $ed = [string]$mj.edition }
+        } catch {}
+        try {
+            if ($mj.PSObject.Properties['updatedUtc'] -and $mj.updatedUtc) { $upd = [string]$mj.updatedUtc }
+            elseif ($mj.PSObject.Properties['imageBuildDate'] -and $mj.imageBuildDate) { $upd = [string]$mj.imageBuildDate }
+        } catch {}
+        $explicit = ''
+        try {
+            if ($mj.PSObject.Properties['imageBuildDate'] -and $mj.imageBuildDate) { $explicit = [string]$mj.imageBuildDate }
+        } catch {}
+        $candDate = Resolve-FbCanonicalImageBuildDateYmd -ExplicitBuildDate $explicit -ImageVersion $iv -UpdatedUtc $upd
+        if (-not $candDate) { continue }
+        if ((Compare-FbImageBuildDateYmd -Left $candDate -Right $bestDate) -gt 0) {
+            $bestDate = $candDate
+            if ($iv) { $bestIv = $iv }
+            if ($ed) { $bestEd = $ed }
+        } elseif (-not $bestDate) {
+            $bestDate = $candDate
+            if ($iv) { $bestIv = $iv }
+            if ($ed) { $bestEd = $ed }
+        }
+        }
+    }
+    if ($bestDate) { $Info.ImageBuildDate = $bestDate }
+    if ($bestIv) { $Info.ImageVersion = $bestIv }
+    if ($bestEd) { $Info.WindowsEdition = $bestEd }
+}
+
+function Get-FbIdentityProp {
+    param(
+        $Identity,
+        [string] $Name
+    )
+    if ($null -eq $Identity) { return '' }
+    try {
+        if ($Identity -is [System.Collections.IDictionary]) {
+            if ($Identity.Contains($Name)) { return [string]$Identity[$Name] }
+        }
+        $prop = $Identity.PSObject.Properties[$Name]
+        if ($prop) { return [string]$prop.Value }
+    } catch {}
+    return ''
+}
+
+function Format-FbWindowsImageBadge {
+    param($Identity)
+    if (-not $Identity) { return '' }
+    $ed = Get-FbIdentityProp -Identity $Identity -Name 'WindowsEdition'
+    $iv = Get-FbIdentityProp -Identity $Identity -Name 'ImageVersion'
+    $explicit = Get-FbIdentityProp -Identity $Identity -Name 'ImageBuildDate'
+    $ymd = Resolve-FbCanonicalImageBuildDateYmd -ExplicitBuildDate $explicit -ImageVersion $iv
+    if (-not $ymd) { $ymd = Get-FbImageVersionStampYmd -ImageVersion $iv }
+    $parts = @()
+    if ($ed) { $parts += $ed }
+    if ($ymd) { $parts += $ymd }
+    if ($parts.Count -gt 0) { return ($parts -join ' | ') }
+    return ''
+}
+
 function Get-FbBuildIdentity {
     <#
         -PayloadRoot : one or more directories to probe, most authoritative
@@ -95,6 +324,8 @@ function Get-FbBuildIdentity {
         ShareScript   = ''
         ImageBuildDate = ''
         ImageVersion   = ''
+        InstallLcuKb   = ''
+        OsBuild        = ''
         WindowsEdition = ''
         Source        = ''   # which signal decided Dev; '' when none was found
     }
@@ -107,71 +338,96 @@ function Get-FbBuildIdentity {
     if ($roots.Count -eq 0) { return $info }
 
     # --- Signal 1: LW_VERSION.json -------------------------------------------
-    # First readable stamp wins for the version numbers, so the nearest root is
-    # authoritative rather than whichever happens to be dev.
-    foreach ($root in $roots) {
-        $stamp = Join-Path $root 'LW_VERSION.json'
-        if (-not (Test-Path -LiteralPath $stamp)) { continue }
+    # Probe FirstBase\LW_VERSION.json and volume-root stamps on every root.
+    # Dev/script fields come from the first readable stamp; image fields prefer
+    # the newest canonical build day so a legacy root stamp cannot mask a
+    # December stick when imageVersion already carries a newer folder stamp.
+    $stampPaths = Get-FbLwVersionStampPathCandidates -Roots $roots
+    $stampApplied = $false
+    $bestImageDate = ''
+    $bestImageVersion = ''
+    $bestWindowsEdition = ''
+    foreach ($stamp in $stampPaths) {
         try {
             $j = Get-Content -LiteralPath $stamp -Raw -ErrorAction Stop | ConvertFrom-Json
         } catch { continue }
 
-        $isDestage = Test-FbStampIsDestage $j
-        if ($isDestage) {
-            $info.Destage = $true
-            $info.Channel = 'destage'
-            if (Test-FbStampSkipWu $j) { $info.DestageSkipWu = $true }
-        } elseif ($j.PSObject.Properties['channel'] -and $j.channel) {
-            $info.Channel = [string]$j.channel
-        }
-        if (Test-FbStampIsDev $j) {
-            $info.Dev = $true
-            $info.Source = 'LW_VERSION.json'
-        }
-        # StrictMode Latest (the WU loop) throws if a slim LW_VERSION.json
-        # omits launcherVersion. Read only properties that exist.
-        $lvProp = $j.PSObject.Properties['launcherVersion']
-        if ($lvProp -and $lvProp.Value) { $info.Launcher = [string]$lvProp.Value }
-        $pvProp = $j.PSObject.Properties['payloadVersion']
-        $svProp = $j.PSObject.Properties['scriptVersion']
-        $vProp = $j.PSObject.Properties['version']
-        if ($pvProp -and $pvProp.Value) { $info.Script = [string]$pvProp.Value }
-        elseif ($svProp -and $svProp.Value) { $info.Script = [string]$svProp.Value }
-        elseif ($vProp -and $vProp.Value) { $info.Script = [string]$vProp.Value }
-        $slProp = $j.PSObject.Properties['shareLauncherVersion']
-        $ssProp = $j.PSObject.Properties['shareScriptVersion']
-        if ($slProp -and $slProp.Value) { $info.ShareLauncher = [string]$slProp.Value }
-        if ($ssProp -and $ssProp.Value) { $info.ShareScript = [string]$ssProp.Value }
-        try {
-            if ($j.PSObject.Properties['imageVersion'] -and $j.imageVersion) {
-                $info.ImageVersion = [string]$j.imageVersion
+        if (-not $stampApplied) {
+            $isDestage = Test-FbStampIsDestage $j
+            if ($isDestage) {
+                $info.Destage = $true
+                $info.Channel = 'destage'
+                if (Test-FbStampSkipWu $j) { $info.DestageSkipWu = $true }
+            } elseif ($j.PSObject.Properties['channel'] -and $j.channel) {
+                $info.Channel = [string]$j.channel
             }
+            if (Test-FbStampIsDev $j) {
+                $info.Dev = $true
+                $info.Source = 'LW_VERSION.json'
+            }
+            $lvProp = $j.PSObject.Properties['launcherVersion']
+            if ($lvProp -and $lvProp.Value) { $info.Launcher = [string]$lvProp.Value }
+            $pvProp = $j.PSObject.Properties['payloadVersion']
+            $svProp = $j.PSObject.Properties['scriptVersion']
+            $vProp = $j.PSObject.Properties['version']
+            if ($pvProp -and $pvProp.Value) { $info.Script = [string]$pvProp.Value }
+            elseif ($svProp -and $svProp.Value) { $info.Script = [string]$svProp.Value }
+            elseif ($vProp -and $vProp.Value) { $info.Script = [string]$vProp.Value }
+            $slProp = $j.PSObject.Properties['shareLauncherVersion']
+            $ssProp = $j.PSObject.Properties['shareScriptVersion']
+            if ($slProp -and $slProp.Value) { $info.ShareLauncher = [string]$slProp.Value }
+            if ($ssProp -and $ssProp.Value) { $info.ShareScript = [string]$ssProp.Value }
+            try {
+                if ($j.PSObject.Properties['installLcuKb'] -and $j.installLcuKb) {
+                    $info.InstallLcuKb = [string]$j.installLcuKb
+                }
+            } catch {}
+            try {
+                if ($j.PSObject.Properties['osBuild'] -and $j.osBuild) {
+                    $info.OsBuild = [string]$j.osBuild
+                }
+            } catch {}
+            $stampApplied = $true
+        }
+
+        $iv = ''
+        $ed = ''
+        $explicit = ''
+        try {
+            if ($j.PSObject.Properties['imageVersion'] -and $j.imageVersion) { $iv = [string]$j.imageVersion }
         } catch {}
         try {
-            if ($j.PSObject.Properties['windowsEdition'] -and $j.windowsEdition) {
-                $info.WindowsEdition = [string]$j.windowsEdition
-            } elseif ($j.PSObject.Properties['edition'] -and $j.edition) {
-                $info.WindowsEdition = [string]$j.edition
-            }
+            if ($j.PSObject.Properties['windowsEdition'] -and $j.windowsEdition) { $ed = [string]$j.windowsEdition }
+            elseif ($j.PSObject.Properties['edition'] -and $j.edition) { $ed = [string]$j.edition }
         } catch {}
         foreach ($dateKey in @('imageBuildDate', 'buildDate', 'wimBuildDate')) {
             try {
                 $dp = $j.PSObject.Properties[$dateKey]
                 if ($dp -and $dp.Value) {
-                    $info.ImageBuildDate = [string]$dp.Value
+                    $explicit = [string]$dp.Value
                     break
                 }
             } catch {}
         }
-        # Folder stamp fills the empty WinPE badge when imageBuildDate was omitted.
-        # Prefer an explicit imageBuildDate already on the stick (Rebuild writes the
-        # canonical staging day; Quick Update preserves it).
-        if ([string]::IsNullOrWhiteSpace($info.ImageBuildDate) -and $info.ImageVersion -match '(\d{8})T\d{6}Z$') {
-            $d = $Matches[1]
-            $info.ImageBuildDate = ('{0}-{1}-{2}' -f $d.Substring(0, 4), $d.Substring(4, 2), $d.Substring(6, 2))
+        $candDate = Resolve-FbCanonicalImageBuildDateYmd -ExplicitBuildDate $explicit -ImageVersion $iv
+        if (-not $candDate) { continue }
+        if ((Compare-FbImageBuildDateYmd -Left $candDate -Right $bestImageDate) -gt 0) {
+            $bestImageDate = $candDate
+            if ($iv) { $bestImageVersion = $iv }
+            if ($ed) { $bestWindowsEdition = $ed }
+        } elseif (-not $bestImageDate) {
+            $bestImageDate = $candDate
+            if ($iv) { $bestImageVersion = $iv }
+            if ($ed) { $bestWindowsEdition = $ed }
         }
-        break
     }
+    if ($bestImageDate) { $info.ImageBuildDate = $bestImageDate }
+    if ($bestImageVersion) { $info.ImageVersion = $bestImageVersion }
+    if ($bestWindowsEdition) { $info.WindowsEdition = $bestWindowsEdition }
+    if ([string]::IsNullOrWhiteSpace($info.ImageBuildDate) -and $info.ImageVersion) {
+        $info.ImageBuildDate = Get-FbImageVersionStampYmd -ImageVersion ([string]$info.ImageVersion)
+    }
+    Merge-FbIdentityFromInstallManifest -Info $info -VolRoots $roots
 
     # --- Signal 2: .dev-build marker -----------------------------------------
     # Only dev builds carry it, so its mere presence is the answer. Checked even
@@ -240,23 +496,16 @@ function Get-FbBuildIdentityForScript {
 
     if ([string]::IsNullOrWhiteSpace($ScriptRoot)) { return (Get-FbBuildIdentity -PayloadRoot @()) }
 
-    $roots = @($ScriptRoot)
+    if ($Layout -eq 'Deploy') {
+        $roots = Get-FbDeployIdentityProbeRoots -ScriptRoot $ScriptRoot
+        return (Get-FbBuildIdentity -PayloadRoot $roots)
+    }
+
+    $roots = @(([string]$ScriptRoot).TrimEnd('\'))
     try {
         $parent = Split-Path -Path $ScriptRoot -Parent
-        if ($parent) {
-            $roots += $parent
-            if ($Layout -eq 'Deploy') {
-                $grand = Split-Path -Path $parent -Parent
-                if ($grand) { $roots += $grand }
-            }
-        }
+        if ($parent) { $roots += ([string]$parent).TrimEnd('\') }
     } catch {}
-
-    if ($Layout -eq 'Deploy') {
-        # Drop the script's own folder: Deploy\ never holds the stamp, and
-        # probing it first would only waste a Test-Path per call.
-        $roots = $roots | Select-Object -Skip 1
-    }
 
     return (Get-FbBuildIdentity -PayloadRoot $roots)
 }

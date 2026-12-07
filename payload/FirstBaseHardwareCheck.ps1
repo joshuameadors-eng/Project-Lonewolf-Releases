@@ -541,7 +541,7 @@ function Invoke-FbHardwareGate {
         if ($passed) {
             Set-FbHardwareCheckSplashStatus -Phase 'HardwarePass' -Message ('Hardware passed ({0}). Operator gate is next.' -f $summary)
         } else {
-            Set-FbHardwareCheckSplashStatus -Phase 'HardwareFail' -Message ('Hardware failed ({0}). Fix the items below on the splash, then restart or open firmware setup.' -f $summary)
+            Set-FbHardwareCheckSplashStatus -Phase 'HardwareFail' -Message ('Hardware check failed ({0}).' -f $summary)
         }
     } catch {}
     Write-FbHardwareCheckLog ("result passed={0} {1}" -f $passed, $summary) $(if ($passed) { 'INFO' } else { 'WARN' })

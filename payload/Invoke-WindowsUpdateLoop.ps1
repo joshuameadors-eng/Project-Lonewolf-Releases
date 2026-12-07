@@ -2893,6 +2893,10 @@ try {
     $buildMarkerLines += '6.1.39: Dump 4FVGN94-0829. Download timeout logged 720s but WaitOne returned after 38 minutes. The cap is now a wall-clock poll, and a timed-out Download() is not disposed on the caller thread. A failed shutdown restarted Explorer and killed the splash with the loop left Queued. SplashWatcher stays up and relaunches the interactive splash until the pipeline is sealed. Loop 1.0.51->1.0.52. WuEngine 1.0.8->1.0.9. SplashWatcher 1.0.1->1.0.2.'
     $buildMarkerLines += '6.1.40: Dump 4FVGN94-1041. The splash said the hardware check was starting, then the loop scanned for updates and restarted because Windows Update still wanted a reboot. FirstBaseHardwareCheck never ran. fb-im Start Hardware Checks queued that same loop and the task stayed Queued. Probes run before that restart. The fb-im button skips the scan and starts the loop directly when the scheduled task does not spawn it. Loop 1.0.52->1.0.53.'
     $buildMarkerLines += '6.1.49: Dump 4FVGN94-1407. Hardware pass opened a bare YouTube embed player that errors. Open the watch page in Edge instead. After the window closed, a Windows Update reboot flag with no CBS key restarted into Audit. That case continues to sysprep /oobe. Scrub renames Project Lonewolf back to Administrator before disabling it. Loop 1.0.53->1.0.54. OpenSettingsAndFinish 1.1.12->1.1.13. OobeOperatorFinalize 1.0.11->1.0.12.'
+    $buildMarkerLines += '7.0.19: Dells 700HN94. First Audit scan failed 0x80070534 because Project Lonewolf did not exist yet. Rename the RID 500 admin before net user, and retry that scan after re-arming the account. A later UpdateId for a title already installed is hidden only when the KB is on the box or the offered driver date is already on that hardware ID. A retry-next-boot driver is still installed. Loop 1.0.58->1.0.59. WuEngine 1.0.10->1.0.11. SetupComplete 1.0.15->1.0.16.'
+    $buildMarkerLines += '7.0.20: Hardware-fail Restart was shutdown /r, so Audit autologon returned to the service account. Restart now requests seal and sysprep /oobe /reboot. Restart to BIOS sets the firmware-setup bit and does not fall back to a normal reboot. Loop 1.0.59->1.0.60. Show-UpdateProgress 3.0.37->3.0.38.'
+    $buildMarkerLines += '7.0.21: Splash wait cards no longer replay their entrance when the timer ticks. Update rows stay listed after the first reboot and during verify. Settle does not show Restarting. A failed hardware check uses its own Restart and Restart to UEFI card. Loop 1.0.60->1.0.61. Show-UpdateProgress 3.0.38->3.0.39.'
+    $buildMarkerLines += '7.0.22: Update cards keep their place while a download amount changes. A later boot does not paint every row Completed. Restart to UEFI seals, then opens firmware setup. Loop 1.0.61->1.0.62. Show-UpdateProgress 3.0.39->3.0.40.'
     [System.IO.File]::WriteAllLines($buildMarkerPath, $buildMarkerLines, [System.Text.Encoding]::UTF8)
     Write-FbLog ("Build marker written: {0} (LoopVersion={1})" -f $buildMarkerPath, $loopVer) 'INFO'
 } catch {
@@ -5611,10 +5615,14 @@ function Set-FbAuditAdministratorAutologon {
     # restores 1.
     $auditUser = 'Project Lonewolf'
     try {
+        Import-Module Microsoft.PowerShell.LocalAccounts -ErrorAction Stop
         $named = $null
         try { $named = Get-LocalUser -Name $auditUser -ErrorAction SilentlyContinue } catch {}
         if (-not $named) {
-            Rename-LocalUser -Name 'Administrator' -NewName $auditUser -ErrorAction Stop
+            $rid500 = @(Get-LocalUser -ErrorAction Stop) | Where-Object { $_.SID -and $_.SID.Value -like '*-500' } | Select-Object -First 1
+            if ($rid500 -and ($rid500.Name -ne $auditUser)) {
+                Rename-LocalUser -Name $rid500.Name -NewName $auditUser -ErrorAction Stop
+            }
         }
     } catch {
         try { Write-FbLog ("Audit admin rename to Project Lonewolf threw: {0}" -f $_.Exception.Message) 'WARN' } catch {}
@@ -6882,6 +6890,8 @@ function Invoke-FbRebootWithFreshStateCheck {
 $script:UiPhase = 'Startup'
 $script:UiMessage = 'Initializing update service'
 $script:UiUpdates = @{}
+$script:FbUiBootStampReady = $false
+$script:FbUiBootStamp = ''
 # Mirror of the cumulative reboot counter the main loop maintains.
 # Written by main-loop code via Update-UiFooterContext so that
 # Save-UiState can stamp "ScriptVersion=... Boot=N" onto every
@@ -7530,7 +7540,7 @@ function Set-UiUpdateStatus {
 }
 
 function Get-FbUiBootStamp {
-    if ($script:FbUiBootStampReady) { return [string]$script:FbUiBootStamp }
+    if ($script:FbUiBootStampReady -eq $true) { return [string]$script:FbUiBootStamp }
     $script:FbUiBootStampReady = $true
     $script:FbUiBootStamp = ''
     try {
@@ -7614,32 +7624,39 @@ function Initialize-UiStateFromDisk {
     if (-not (Test-Path $StatusFile)) { return }
     try {
         $obj = Get-Content -Path $StatusFile -Raw | ConvertFrom-Json
-        if (-not (Test-FbUiStatusFromThisBoot -StatusObject $obj)) {
-            try { Write-FbLog 'Startup: previous-boot wu-status rows left off the splash. Success ledger and exact-title ledger stay on disk.' 'INFO' } catch {}
-            return
+        $fbStatusThisBoot = [bool](Test-FbUiStatusFromThisBoot -StatusObject $obj)
+        if (-not $fbStatusThisBoot) {
+            try { Write-FbLog 'Startup: keeping previous-boot update rows on the splash. This boot will rewrite their status.' 'INFO' } catch {}
         }
         foreach ($u in @($obj.updates)) {
             if (-not $u) { continue }
             $id = [string]$u.Id
             if ([string]::IsNullOrWhiteSpace($id)) { $id = [string]$u.Title }
             if ([string]::IsNullOrWhiteSpace($id)) { continue }
+            $rowStatus = [string]$u.Status
+            $rowDetail = [string]$u.Detail
+            if ($rowDetail -match '(?i)will settle on first user logon' -and $rowStatus -match '(?i)^(Completed|Done)$') {
+                $rowStatus = 'Pending restart'
+            }
             $script:UiUpdates[$id] = [ordered]@{
                 Id        = $id
                 Title     = [string]$u.Title
-                Status    = [string]$u.Status
+                Status    = $rowStatus
                 Retries   = [int]$u.Retries
-                Detail    = [string]$u.Detail
+                Detail    = $rowDetail
                 UpdatedAt = if ($u.UpdatedAt) { [string]$u.UpdatedAt } else { (Get-Date).ToString('o') }
             }
         }
-        try {
-            if ($obj.PSObject.Properties['phase'] -and -not [string]::IsNullOrWhiteSpace([string]$obj.phase)) {
-                $script:UiPhase = [string]$obj.phase
-            }
-            if ($obj.PSObject.Properties['message'] -and -not [string]::IsNullOrWhiteSpace([string]$obj.message)) {
-                $script:UiMessage = [string]$obj.message
-            }
-        } catch {}
+        if ($fbStatusThisBoot) {
+            try {
+                if ($obj.PSObject.Properties['phase'] -and -not [string]::IsNullOrWhiteSpace([string]$obj.phase)) {
+                    $script:UiPhase = [string]$obj.phase
+                }
+                if ($obj.PSObject.Properties['message'] -and -not [string]::IsNullOrWhiteSpace([string]$obj.message)) {
+                    $script:UiMessage = [string]$obj.message
+                }
+            } catch {}
+        }
     } catch {}
 }
 
@@ -9099,8 +9116,9 @@ function Invoke-FbHideRedundant25H2FeatureUpdates {
     .SYNOPSIS
         Drop same-version and N+1 feature/enablement offers (25H2 on 25H2,
         26H2 on 25H2, etc.) from a scan list for this imaging pass only.
-        Hide via WUA and add to GivenUp. Quality/security updates are kept.
-        TargetReleaseVersion is cleared at seal so upgrades can install after.
+        Also drops image-baseline cumulative/quality re-offers (stamped LCU /
+        osBuild). Hide via WUA and add to GivenUp. TargetReleaseVersion is
+        cleared at seal so upgrades can install after.
     #>
     param(
         [Parameter(Mandatory)] [AllowNull()] [AllowEmptyCollection()] $Updates,
@@ -9110,6 +9128,23 @@ function Invoke-FbHideRedundant25H2FeatureUpdates {
     try { $osId = Get-FbOsVersionIdentity } catch { $osId = $null }
     $osRelease = $null
     try { $osRelease = Get-FbOsReleaseIdentity } catch { $osRelease = $null }
+    $imageVersion = ''
+    $stampedInstallLcuKb = ''
+    $stampedOsBuild = ''
+    try {
+        if (Get-Command -Name Get-FbBuildIdentityForScript -ErrorAction SilentlyContinue) {
+            $bid = Get-FbBuildIdentityForScript -ScriptRoot $PSScriptRoot -Layout Payload
+            try { $imageVersion = [string]$bid.ImageVersion } catch {}
+            try { $stampedInstallLcuKb = [string]$bid.InstallLcuKb } catch {}
+            try { $stampedOsBuild = [string]$bid.OsBuild } catch {}
+        }
+    } catch {}
+    $liveUbr = 0
+    $osMajor = 0
+    if ($osRelease) {
+        try { $liveUbr = [int]$osRelease.UBR } catch { $liveUbr = 0 }
+        try { $osMajor = [int]$osRelease.CurrentBuild } catch { $osMajor = 0 }
+    }
     $kept = @()
     foreach ($u in @($Updates)) {
         if (-not $u) { continue }
@@ -9119,7 +9154,21 @@ function Invoke-FbHideRedundant25H2FeatureUpdates {
         try { $kb = [string]$u.KB } catch {}
         $kbs = @()
         try { $kbs = @($u.KBArticleIDs) } catch {}
-        if (-not (Test-FbIsRedundant25H2FeatureUpdate -Title $title -KB $kb -KBArticleIDs $kbs -Os $osRelease)) {
+        $rawType = 0
+        try { $rawType = [int]$u.TypeRaw } catch {
+            try { if ([string]$u.Type -eq 'Driver') { $rawType = 2 } } catch {}
+        }
+        $cats = @()
+        try { $cats = @($u.Categories) } catch {}
+        $hideBaseline = $false
+        try {
+            $hideBaseline = [bool](Test-FbWuShouldHideImageBaselineQualityUpdate -Title $title -KbList $kbs -RawType $rawType -Categories $cats -StampedInstallLcuKb $stampedInstallLcuKb -StampedOsBuild $stampedOsBuild -LiveUbr $liveUbr -OsCurrentBuild $osMajor)
+        } catch { $hideBaseline = $false }
+        $hideFeature = $false
+        try {
+            $hideFeature = [bool](Test-FbIsRedundant25H2FeatureUpdate -Title $title -KB $kb -KBArticleIDs $kbs -Os $osRelease -ImageVersion $imageVersion)
+        } catch { $hideFeature = $false }
+        if (-not $hideBaseline -and -not $hideFeature) {
             $kept += $u
             continue
         }
@@ -9127,7 +9176,11 @@ function Invoke-FbHideRedundant25H2FeatureUpdates {
         try { $uid = [string]$u.UpdateId } catch {}
         $dv = if ($osId) { $osId.DisplayVersion } else { '?' }
         $bld = if ($osId) { $osId.CurrentBuild } else { 0 }
-        Write-FbLog ("Scan-list hide feature upgrade: Title='{0}' KB={1} Id={2} (OS build={3} DisplayVersion={4})" -f $title, $kb, $uid, $bld, $dv) 'WARN'
+        if ($hideBaseline) {
+            Write-FbLog ("Scan-list hide image baseline: Title='{0}' KB={1} Id={2} (OS build={3} UBR={4} stampBuild={5} stampKb={6})" -f $title, $kb, $uid, $bld, $liveUbr, $stampedOsBuild, $stampedInstallLcuKb) 'WARN'
+        } else {
+            Write-FbLog ("Scan-list hide feature upgrade: Title='{0}' KB={1} Id={2} (OS build={3} DisplayVersion={4})" -f $title, $kb, $uid, $bld, $dv) 'WARN'
+        }
         if ($GivenUpSet -and -not [string]::IsNullOrWhiteSpace($uid)) {
             [void]$GivenUpSet.Add($uid)
             try {
@@ -14309,7 +14362,7 @@ function Get-FbAuditSplashCopy {
         'checks-fail' {
             @{
                 Phase   = 'HardwareFail'
-                Message = 'Hardware failed. The splash lists failed checks. Use Restart or Restart to BIOS. The device stays on until checks pass.'
+                Message = 'Hardware check failed.'
             }
         }
         'sealing' {
@@ -14601,6 +14654,20 @@ function Invoke-FbStopForHardwareGate {
     # $true: probes are still open. Caller must not scan, restart, or seal.
     # $false: hardware is recorded. Servicing may continue.
     if (Test-FbHardwareGateComplete) { return $false }
+    $sealReqEarly = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-now'
+    if (Test-Path -LiteralPath $sealReqEarly) {
+        try { Remove-Item -LiteralPath $sealReqEarly -Force -ErrorAction SilentlyContinue } catch {}
+        $script:FbHardwareFailSealRequested = $true
+        $script:FbHardwareGateFailed = $true
+        $script:FbHardwareGateAwaitingOperator = $false
+        $uefiSeal = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-uefi'
+        if (Test-Path -LiteralPath $uefiSeal) {
+            $script:FbHardwareFailSealToUefi = $true
+            try { Remove-Item -LiteralPath $uefiSeal -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Write-FbLog 'Hardware fail Restart: seal was already requested. Skipping another probe pass and sealing to OOBE.' 'WARN'
+        return $false
+    }
     Write-FbLog 'Hardware gate: running Wi-Fi, sound, and camera probes before any servicing restart. A pending Windows Update reboot does not skip the check.' 'WARN'
     try { Set-UiPhase -Phase 'HardwareChecks' -Message 'Starting hardware check.' } catch {}
     $script:FbHardwareGateFailed = $false
@@ -14615,7 +14682,29 @@ function Invoke-FbStopForHardwareGate {
     }
     $awaiting = $false
     try { $awaiting = [bool]$script:FbHardwareGateAwaitingOperator } catch { $awaiting = $false }
-    if ($awaiting) { return $true }
+    if ($awaiting) {
+        $sealReq = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-now'
+        if (-not (Test-Path -LiteralPath $sealReq)) {
+            Write-FbLog 'Hardware gate FAIL: waiting on the splash. Restart seals and restarts into Windows setup. Restart to BIOS opens firmware setup and does not seal.' 'WARN'
+            try { Set-UiPhase -Phase 'HardwareFail' -Message 'Hardware check failed.' } catch {}
+            while (-not (Test-Path -LiteralPath $sealReq)) {
+                try { Update-FbHeartbeat -Phase 'HardwareFail' } catch {}
+                Start-Sleep -Seconds 1
+            }
+        }
+        try { Remove-Item -LiteralPath $sealReq -Force -ErrorAction SilentlyContinue } catch {}
+        $script:FbHardwareFailSealRequested = $true
+        $script:FbHardwareGateFailed = $true
+        $script:FbHardwareGateAwaitingOperator = $false
+        $uefiSeal = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-uefi'
+        if (Test-Path -LiteralPath $uefiSeal) {
+            $script:FbHardwareFailSealToUefi = $true
+            try { Remove-Item -LiteralPath $uefiSeal -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Write-FbLog 'Hardware fail Restart: seal requested. Continuing to sysprep /oobe /reboot (customer OOBE, not the Audit service account).' 'WARN'
+        try { Set-UiPhase -Phase 'Sealing' -Message 'Hardware failed. Sealing and restarting into Windows setup (OOBE).' } catch {}
+        return $false
+    }
     if (-not $confirmed -and -not $script:FbHardwareGateFailed) { return $true }
     return $false
 }
@@ -15618,10 +15707,8 @@ function Invoke-FbOobeHandoff {
     Set-UiPhase -Phase 'Waiting' -Message $handoffMsg
     Update-FbHeartbeat -Phase 'Waiting'
 
-    # Step 2: relabel pending-restart rows so the user can see the
-    # device IS done updating. Count is logged for the diag dump.
-    $relabeled = Set-FbAllUpdatesDeferred
-    Write-FbLog ("OOBE handoff: relabeled {0} pending-restart row(s) to Completed with deferred-settle note." -f $relabeled) 'WARN'
+    # Do not paint every row Completed here. A later boot was showing
+    # unfinished updates as done because this relabel ran before the next scan.
 
     # Step 3: also surface the explicit activity bar text per the
     # 2026-05-11 1145 spec (the user's request: the device IS done
@@ -15983,7 +16070,11 @@ function Invoke-FbOobeHandoff {
         $fbHwFail = Join-Path $FbProgramDataFirstBase '.hardware-gate-fail-restart'
         $script:FbHardwareGateFailed = $false
         $script:FbHardwareGateAwaitingOperator = $false
-        if (Test-Path -LiteralPath $fbHwDone) {
+        if ($script:FbHardwareFailSealRequested) {
+            $script:FbHardwareGateFailed = $true
+            $script:FbHardwareGateAwaitingOperator = $false
+            Write-FbLog 'Hardware fail Restart: seal already requested. Not probing again.' 'WARN'
+        } elseif (Test-Path -LiteralPath $fbHwDone) {
             $script:FbHardwareGateFailed = [bool](Test-Path -LiteralPath $fbHwFail)
             Write-FbLog ("Hardware gate already complete (fail={0}); skipping operator step." -f $script:FbHardwareGateFailed) 'INFO'
             try { Clear-FbHandoffPendingMarker } catch {}
@@ -16004,7 +16095,7 @@ function Invoke-FbOobeHandoff {
             } catch { $fbAwaitingOperator = $false }
             if ($fbAwaitingOperator) {
                 Write-FbLog 'Hardware gate is waiting on the splash after a failed check. Not scrubbing or sealing. Device stays in Audit.' 'WARN'
-                try { Set-UiPhase -Phase 'HardwareFail' -Message 'Hardware failed. Use Restart or Restart to BIOS on the splash. The device stays on.' } catch {}
+                try { Set-UiPhase -Phase 'HardwareFail' -Message 'Hardware check failed.' } catch {}
                 return
             }
             if (-not $fbHwConfirmed -and -not $script:FbHardwareGateFailed) {
@@ -16157,8 +16248,16 @@ function Invoke-FbOobeHandoff {
         }
 
         if ($sysprepOk) {
-            Write-FbLog ('5038: OOBE handoff: sysprep launched (/oobe /reboot). Device will RESTART into customer OOBE (FirstBase will not run as defaultuser0).') 'WARN'
-            Set-UiPhase -Phase 'Sealing' -Message 'Sysprep launched. Device will restart into Windows setup (OOBE) shortly...'
+            if ($script:FbHardwareFailSealToUefi) {
+                Write-FbLog 'Hardware fail Restart to UEFI: sysprep validated. Rebooting into firmware setup. The service account will not sign in again.' 'WARN'
+                Set-UiPhase -Phase 'Sealing' -Message 'Opening firmware setup.'
+                try { Invoke-FbFirmwareRebootAfterSysprepValidation } catch {
+                    Write-FbLog ("Hardware fail Restart to UEFI: firmware reboot threw: {0}" -f $_.Exception.Message) 'ERROR'
+                }
+            } else {
+                Write-FbLog ('5038: OOBE handoff: sysprep launched (/oobe /reboot). Device will RESTART into customer OOBE (FirstBase will not run as defaultuser0).') 'WARN'
+                Set-UiPhase -Phase 'Sealing' -Message 'Sysprep launched. Device will restart into Windows setup (OOBE) shortly...'
+            }
             Update-FbHeartbeat -Phase 'Completed'
 
             # 2026.05.20.2213s: post-sysprep warning-popup RunOnce
@@ -17909,6 +18008,71 @@ function Register-FbSkippedExactTitleDuplicate {
     } catch {}
 }
 
+function Test-FbWuKbAlreadyInstalled {
+    param([string[]]$KbArticleIds)
+    foreach ($raw in @($KbArticleIds)) {
+        $n = ''
+        $s = [string]$raw
+        if ($s -match '(?i)KB(\d+)') { $n = $Matches[1] }
+        elseif ($s -match '^\d+$') { $n = $s }
+        if (-not $n) { continue }
+        try {
+            $hit = @(Get-CimInstance -ClassName Win32_QuickFixEngineering -Filter ("HotFixID='KB{0}'" -f $n) -ErrorAction SilentlyContinue)
+            if ($hit.Count -gt 0) { return $true }
+        } catch {}
+    }
+    return $false
+}
+
+function Get-FbPnpSignedDriversCached {
+    if ($null -ne $script:FbPnpDriverCache) { return @($script:FbPnpDriverCache) }
+    $script:FbPnpDriverCache = @()
+    try { $script:FbPnpDriverCache = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop) } catch {}
+    return @($script:FbPnpDriverCache)
+}
+
+function Test-FbWuDriverAlreadyPresent {
+    param(
+        [string]$HardwareId,
+        [string]$OfferedDate
+    )
+    if ([string]::IsNullOrWhiteSpace($HardwareId) -or [string]::IsNullOrWhiteSpace($OfferedDate)) { return $false }
+    $needle = $HardwareId.Trim()
+    if ($needle.Length -lt 8) { return $false }
+    $offered = $null
+    try { $offered = [datetime]$OfferedDate } catch { return $false }
+    foreach ($d in @(Get-FbPnpSignedDriversCached)) {
+        if (-not $d) { continue }
+        $hw = ''
+        $dev = ''
+        try { $hw = [string]$d.HardWareID } catch {}
+        try { $dev = [string]$d.DeviceID } catch {}
+        $blob = ($hw + '|' + $dev)
+        if (($blob -notlike ('*' + $needle + '*')) -and ($needle -notlike ('*' + $hw + '*'))) { continue }
+        $installed = $null
+        try { if ($d.DriverDate) { $installed = [datetime]$d.DriverDate } } catch { $installed = $null }
+        if ($installed -and ($installed.Date -eq $offered.Date)) { return $true }
+    }
+    return $false
+}
+
+function Test-FbWuReofferAlreadyOnDevice {
+    param($Update)
+    $title = ''
+    try { $title = [string]$Update.Title } catch { $title = '' }
+    if (-not (Test-FbExactTitleSucceeded -Title $title)) { return $false }
+    $kbs = @()
+    try { if ($Update.KBArticleIDs) { $kbs = @($Update.KBArticleIDs) } } catch {}
+    try { if ($Update.KB) { $kbs += [string]$Update.KB } } catch {}
+    if (Test-FbWuKbAlreadyInstalled -KbArticleIds $kbs) { return $true }
+    $hw = ''
+    $dt = ''
+    try { $hw = [string]$Update.DriverHardwareId } catch {}
+    try { $dt = [string]$Update.DriverVerDate } catch {}
+    if (Test-FbWuDriverAlreadyPresent -HardwareId $hw -OfferedDate $dt) { return $true }
+    return $false
+}
+
 function Invoke-FbBucketApply {
     <#
         Apply a single classifier bucket from the unified scan result.
@@ -18075,14 +18239,15 @@ function Invoke-FbBucketApply {
     # updates return ResultCode=2 but stay applicable; retrying within
     # the same boot is wasted work and feeds the sticky-residual loop.
     #
-    # Exact-title dedupe is only inside this bucket. Two GUIDs of the same
-    # title in one Install() call keep the first id. A later scan that still
-    # offers that title downloads it. A persisted title match must not hide
-    # it (dump 4FVGN94-1406: 13 updates were still offered when updates
-    # complete ran). The same UpdateId still uses the success-ledger skip.
+    # Exact-title dedupe inside this bucket keeps the first id. A later scan
+    # that still offers that title is downloaded unless the package is already
+    # on the device (installed KB, or the offered driver date is already on
+    # that hardware ID). A title that only failed or asked to retry next boot
+    # is not refused. The same UpdateId still uses the success-ledger skip.
     $skippedFromPrior   = @()
     $skippedFromDefender = @()
     $bucketUpdatesActive = @()
+    $reofferVerified = @()
     $exactTitleDupesSkipped = 0
     $keptExactTitles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     try { Initialize-FbExactTitleSets } catch {}
@@ -18141,11 +18306,31 @@ function Invoke-FbBucketApply {
             $skippedFromDefender += $u
         } elseif ($skippedFromLedger) {
             $skippedFromPrior += $u
+        } elseif (Test-FbWuReofferAlreadyOnDevice -Update $u) {
+            $reofferVerified += $u
         } else {
             if (-not [string]::IsNullOrWhiteSpace($exactTitle)) {
                 try { [void]$keptExactTitles.Add($exactTitle) } catch {}
             }
             $bucketUpdatesActive += $u
+        }
+    }
+    if (@($reofferVerified).Count -gt 0) {
+        $hideIds = @($reofferVerified | ForEach-Object { [string]$_.UpdateId } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $hidden = 0
+        try { $hidden = [int](Hide-FbWuOfferedUpdates -UpdateIds $hideIds) } catch { $hidden = 0 }
+        if ($hidden -ge @($hideIds).Count -and @($hideIds).Count -gt 0) {
+            foreach ($u in @($reofferVerified)) {
+                $uid = [string]$u.UpdateId
+                $title = [string]$u.Title
+                if ([string]::IsNullOrWhiteSpace($title)) { $title = $uid }
+                Write-FbLog ("Refused reoffer already on device: '{0}' ({1}). Hidden so the next scan will not offer it." -f $title, $uid) 'WARN'
+                Set-UiUpdateStatus -UpdateId $uid -Title $title -Status 'Completed' -Retries 0 -Detail 'Reoffer refused: this update is already installed on the device.'
+                $outcome.Skipped++
+            }
+        } else {
+            Write-FbLog ("Reoffer was already on the device but hide returned {0}/{1}. Those updates will be installed." -f $hidden, @($hideIds).Count) 'WARN'
+            foreach ($u in @($reofferVerified)) { $bucketUpdatesActive += $u }
         }
     }
     foreach ($u in $skippedFromPrior) {
@@ -19585,23 +19770,34 @@ if ($script:DeferredStartupInstallsCompletedHandoff -and $script:InstallsComplet
         Write-FbLog ("InstallsCompleted gate: informational scan setup threw: {0}" -f $_.Exception.Message) 'WARN'
     }
 
-    # Relabel ALL existing 'Pending restart' / 'Retrying' / etc. rows
-    # to 'Completed' with the explicit deferred-settlement detail.
-    # This is the user-visible signal that the device IS done; only
-    # the reboot is outstanding (and Windows itself will settle that
-    # on first user logon).
+    # Leave row status as it is. Do not paint unfinished updates Completed
+    # on the verifying page. Offered updates are added so they stay visible.
     $fbGateStillOffered = $false
     try { if ($gateScanCount -gt 0) { $fbGateStillOffered = $true } } catch { $fbGateStillOffered = $false }
     if ($fbGateStillOffered) {
-        Write-FbLog ("InstallsCompleted gate: not relabeling rows to Completed; informational scan still offers {0} update(s). STAGE 1 installs them before hardware." -f $gateScanCount) 'WARN'
-        try { Set-UiPhase -Phase 'Verifying' -Message ("{0} update(s) are still available. Installing them before hardware checks." -f $gateScanCount) } catch {}
+        Write-FbLog ("InstallsCompleted gate: scan still offers {0} update(s). Showing them before hardware checks. Not marking them completed." -f $gateScanCount) 'WARN'
+        foreach ($fbOffered in @($gateScan)) {
+            if (-not $fbOffered) { continue }
+            $fbOfferedId = ''
+            $fbOfferedTitle = ''
+            try { $fbOfferedId = [string]$fbOffered.UpdateId } catch {}
+            try { $fbOfferedTitle = [string]$fbOffered.Title } catch {}
+            if ([string]::IsNullOrWhiteSpace($fbOfferedId)) { $fbOfferedId = $fbOfferedTitle }
+            if ([string]::IsNullOrWhiteSpace($fbOfferedId)) { continue }
+            $fbOfferedKnown = $false
+            try {
+                if ($script:UiUpdates.ContainsKey($fbOfferedId)) {
+                    $fbOfferedKnown = [string]$script:UiUpdates[$fbOfferedId].Status -match '(?i)^(Completed|Done|Failed|Skipped)$'
+                }
+            } catch {}
+            if ($fbOfferedKnown) { continue }
+            try {
+                Set-UiUpdateStatus -UpdateId $fbOfferedId -Title $fbOfferedTitle -Status 'Still offered' -Retries 0 -Detail 'Still offered. Verifying before hardware checks.'
+            } catch {}
+        }
+        try { Set-UiPhase -Phase 'Verifying' -Message 'Verifying updates.' } catch {}
     } else {
-    try {
-        $gateRelabel = Set-FbAllUpdatesDeferred
-        Write-FbLog ("InstallsCompleted gate: relabeled {0} UI row(s) to Completed with the deferred-settle note." -f $gateRelabel) 'WARN'
-    } catch {
-        Write-FbLog ("InstallsCompleted gate: Set-FbAllUpdatesDeferred threw: {0}" -f $_.Exception.Message) 'WARN'
-    }
+        try { Set-UiPhase -Phase 'Verifying' -Message 'Verifying updates.' } catch {}
     }
 
     # Hand off to OOBE. Invoke-FbOobeHandoff always exits the process.
@@ -19655,9 +19851,8 @@ try {
                 # "completed -> scan -> retry-on-next-boot" flicker. The
                 # 'Verifying' phase keeps the UI honest until convergence
                 # is actually proven by the STAGE 1 gate.
-                Set-UiPhase -Phase 'Verifying' -Message 'Updates installed in prior run - verifying convergence before OOBE handoff...'
+                Set-UiPhase -Phase 'Verifying' -Message 'Verifying updates.'
                 try { Update-FbHeartbeat -Phase 'Verifying' } catch {}
-                try { Set-FbAllUpdatesDeferred | Out-Null } catch {}
                 Invoke-FbOobeHandoff -Reason 'Main-loop top guard observed InstallsCompleted=true; bypassing all bucket iterations.'
                 exit 0
             }
@@ -19723,6 +19918,20 @@ if ($preInstallDefenderState -eq 'disabled') {
 } else {
     Write-FbLog ("Pre-install Defender disable: defender-state.flag state='{0}' (raw='{1}'); calling Set-FbDefenderRealtime to disable." -f $preInstallDefenderState, ([string]$preInstallDefenderRaw).Trim()) 'INFO'
     Set-FbDefenderRealtime -Enabled $false -Reason 'pre-install'
+}
+
+$fbHwFailSealNow = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-now'
+if (Test-Path -LiteralPath $fbHwFailSealNow) {
+    $script:FbHardwareFailSealRequested = $true
+    $script:FbHardwareGateFailed = $true
+    $script:FbHardwareGateAwaitingOperator = $false
+    $uefiSealEarly = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-uefi'
+    if (Test-Path -LiteralPath $uefiSealEarly) {
+        $script:FbHardwareFailSealToUefi = $true
+        try { Remove-Item -LiteralPath $uefiSealEarly -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    Write-FbLog 'Hardware fail Restart: seal marker is present at loop start. Skipping Windows Update and sealing to OOBE.' 'WARN'
+    Invoke-FbOobeHandoff -Reason 'hardware-fail Restart requested seal and reboot to customer OOBE'
 }
 
 while ($iter -lt $maxIterations) {
@@ -20170,6 +20379,18 @@ while ($iter -lt $maxIterations) {
             try { Set-UiPhase -Phase 'Verifying' -Message 'Windows Update rejected the system clock. Updates are not complete.' } catch {}
             try { Stop-Transcript | Out-Null } catch {}
             exit 1
+        }
+
+        if ($_.Exception.Message -match '80070534') {
+            $scanRetry++
+            Write-FbLog ("[Pass {0}] Scan failed 0x80070534 (no account SID mapping). Re-arming the Audit admin and scanning again. Retry {1}/2." -f $iter, $scanRetry) 'WARN'
+            try { Set-UiPhase -Phase 'Scanning' -Message 'Windows Update could not map the sign-in account. Retrying the scan...' } catch {}
+            try { Set-FbAuditAdministratorAutologon } catch {}
+            Start-Sleep -Seconds 8
+            if ($scanRetry -le 2) {
+                $iter--
+                continue
+            }
         }
 
         $runHadErrors = $true

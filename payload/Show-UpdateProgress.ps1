@@ -280,8 +280,18 @@ try {
     try { $script:FbSplashOsDisplayVersion = ([string]$fbSplashCv.DisplayVersion).Trim() } catch { $script:FbSplashOsDisplayVersion = '' }
     if ($script:FbSplashOsDisplayVersion -match '(?i)(\d{2})\s*H\s*([12])') {
         $script:FbSplashOsCurrentFeature = ('{0}H{1}' -f $Matches[1], $Matches[2]).ToUpper()
-    } elseif ($script:FbSplashOsCurrentBuild -ge 26100) {
-        $script:FbSplashOsCurrentFeature = '25H2'
+    } else {
+        try {
+            $fbSplashIdentityPs1 = Join-Path $PSScriptRoot 'FirstBaseBuildIdentity.ps1'
+            if (Test-Path -LiteralPath $fbSplashIdentityPs1) {
+                . $fbSplashIdentityPs1
+                $fbSplashId = Get-FbBuildIdentityForScript -ScriptRoot $PSScriptRoot -Layout Payload
+                $ivTok = [string]$fbSplashId.ImageVersion
+                if ($ivTok -match '(?i)(\d{2})\s*H\s*([12])') {
+                    $script:FbSplashOsCurrentFeature = ('{0}H{1}' -f $Matches[1], $Matches[2]).ToUpper()
+                }
+            }
+        } catch {}
     }
     if ($script:FbSplashOsCurrentFeature -match '(?i)^(\d{2})H([12])$') {
         $script:FbSplashOsCurrentFeatureRank = (([int]$Matches[1] * 10) + [int]$Matches[2])
@@ -302,7 +312,7 @@ function Test-FbSplashIsRedundant25H2Title {
     } elseif ($t -match '(?i)Cumulative\s+Update|Security\s+Intelligence|Servicing\s+Stack|\.NET\s+Framework|Malicious\s+Software|Definition\s+Update|Quality\s+Update|Monthly\s+Rollup|\bLCU\b|\bSSU\b') {
         return $false
     }
-    $isFeature = [bool]($t -match '(?i)enablement\s+package|feature\s+update(\s+to)?\s+windows|KB5054156')
+    $isFeature = [bool]($t -match '(?i)enablement\s+package|feature\s+update(\s+to)?\s+windows')
     if (-not $isFeature -and $t -notmatch '(?i)(?:windows|win)\s*11,?\s*version\s*\d{2}\s*H\s*[12]') {
         return $false
     }
@@ -311,8 +321,6 @@ function Test-FbSplashIsRedundant25H2Title {
         $offered = ('{0}H{1}' -f $Matches[1], $Matches[2]).ToUpper()
     } elseif ($t -match '(?i)\b(\d{2})\s*H\s*([12])\b') {
         $offered = ('{0}H{1}' -f $Matches[1], $Matches[2]).ToUpper()
-    } elseif ($t -match '(?i)KB5054156') {
-        $offered = '25H2'
     }
     if ($script:FbSplashOsCurrentFeatureRank -le 0) { return $false }
     if (-not $offered) { return $true }
@@ -1456,7 +1464,7 @@ try {
                             <WrapPanel Name="UpdatesWrap" Orientation="Horizontal" Margin="0,6,0,0"/>
                         </ScrollViewer>
                         <TextBlock Name="UpdatesPlaceholder"
-                                   Text="Waiting for this boot's updates"
+                                   Text="Checking for updates"
                                    Foreground="#FF87CEEB"
                                    FontSize="16"
                                    HorizontalAlignment="Center"
@@ -1483,9 +1491,47 @@ try {
                                 <TextBlock Name="StatusNoticeTitle" Text="" Foreground="White" FontSize="20" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/>
                                 <TextBlock Name="StatusNoticeDetail" Text="" Foreground="#FFB8D4EA" FontSize="14" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,0" MaxWidth="400"/>
                                 <TextBlock Name="StatusNoticeFailList" Text="" Foreground="#FFFFCDD2" FontSize="13" TextAlignment="Left" TextWrapping="Wrap" Margin="0,10,0,0" MaxWidth="420" Visibility="Collapsed"/>
-                                <StackPanel Name="StatusNoticeFailActions" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,14,0,0" Visibility="Collapsed">
-                                    <Button Name="StatusNoticeRestartBtn" Content="Restart" MinWidth="120" Margin="0,0,10,0" Padding="14,8" FontSize="14" FontWeight="SemiBold"/>
-                                    <Button Name="StatusNoticeFirmwareBtn" Content="Restart to BIOS" MinWidth="150" Padding="14,8" FontSize="14" FontWeight="SemiBold"/>
+                                <StackPanel Name="StatusNoticeFailActions" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,16,0,0" Visibility="Collapsed">
+                                    <Button Name="StatusNoticeRestartBtn" MinWidth="200" Margin="0,0,14,0" Padding="0" Cursor="Hand" Foreground="White">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="Button">
+                                                <Border x:Name="RestartBd" Background="#FF0E7490" BorderBrush="#FF22D3EE" BorderThickness="1.5" CornerRadius="10" Padding="16,12">
+                                                    <StackPanel>
+                                                        <TextBlock Text="Restart" FontSize="16" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center"/>
+                                                        <TextBlock Text="Opens Windows setup" FontSize="12" Foreground="#FFB8D4EA" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+                                                    </StackPanel>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="RestartBd" Property="Background" Value="#FF155E75"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsEnabled" Value="False">
+                                                        <Setter TargetName="RestartBd" Property="Opacity" Value="0.45"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Button.Template>
+                                    </Button>
+                                    <Button Name="StatusNoticeFirmwareBtn" MinWidth="200" Padding="0" Cursor="Hand">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="Button">
+                                                <Border x:Name="BiosBd" Background="#FF1C1408" BorderBrush="#FFF59E0B" BorderThickness="1.5" CornerRadius="10" Padding="16,12">
+                                                    <StackPanel>
+                                                        <TextBlock Text="Restart to UEFI" FontSize="16" FontWeight="SemiBold" Foreground="#FFFDE68A" HorizontalAlignment="Center"/>
+                                                        <TextBlock Text="Opens firmware setup." FontSize="12" Foreground="#FFF6D48A" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+                                                    </StackPanel>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="BiosBd" Property="Background" Value="#FF3F2A12"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsEnabled" Value="False">
+                                                        <Setter TargetName="BiosBd" Property="Opacity" Value="0.45"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Button.Template>
+                                    </Button>
                                 </StackPanel>
                                 <TextBlock Name="StatusNoticeTimer" Text="" Foreground="#FF22D3EE" FontSize="28" FontFamily="Consolas" FontWeight="Bold" TextAlignment="Center" Margin="0,10,0,0" Visibility="Collapsed"/>
                             </StackPanel>
@@ -1977,9 +2023,8 @@ function Get-FbSplashHardwareFailListText {
             [void]$lines.Add(('- {0}' -f $Matches[1].Trim()))
         }
     }
-    if ($lines.Count -eq 0) { return 'Failed checks could not be read. Inspect C:\ProgramData\FirstBase\.hardware-gate-result.json.' }
-    $banner = 'This device will not auto-seal. The desktop will open. Seal manually from fb-im when checks pass.'
-    return ($banner + [Environment]::NewLine + [Environment]::NewLine + ($lines -join [Environment]::NewLine))
+    if ($lines.Count -eq 0) { return 'Failed checks could not be read.' }
+    return ($lines -join [Environment]::NewLine)
 }
 
 function Hide-FbSplashHardwareFailPanel {
@@ -2005,25 +2050,166 @@ function Show-FbSplashHardwareFailPanel {
     }
 }
 
+function Invoke-FbSplashRequestHardwareFailSeal {
+    param([switch]$Firmware)
+    $dir = 'C:\ProgramData\FirstBase'
+    try {
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        }
+        $note = if ($Firmware) { 'seal to UEFI' } else { 'seal requested' }
+        Set-Content -LiteralPath (Join-Path $dir '.hardware-fail-seal-now') -Value ('{0} {1}' -f $note, (Get-Date -Format 'o')) -Encoding ascii -Force
+        if ($Firmware) {
+            Set-Content -LiteralPath (Join-Path $dir '.hardware-fail-seal-uefi') -Value ('uefi {0}' -f (Get-Date -Format 'o')) -Encoding ascii -Force
+        } else {
+            Remove-Item -LiteralPath (Join-Path $dir '.hardware-fail-seal-uefi') -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        try { Write-SplashLog ("Hardware-fail seal request failed: {0}" -f $_.Exception.Message) 'ERROR' } catch {}
+        return $false
+    }
+    $running = $false
+    try {
+        $hits = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -and ($_.Name -match '^(powershell|pwsh)\.exe$') -and $_.CommandLine -and ($_.CommandLine -match 'Invoke-WindowsUpdateLoop\.ps1')
+        })
+        if ($hits.Count -gt 0) { $running = $true }
+    } catch {}
+    if (-not $running) {
+        $loop = Join-Path $FbRoot 'Invoke-WindowsUpdateLoop.ps1'
+        if (Test-Path -LiteralPath $loop) {
+            $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            if (-not (Test-Path -LiteralPath $ps)) { $ps = 'powershell.exe' }
+            try {
+                Start-Process -FilePath $ps -WindowStyle Hidden -ArgumentList @(
+                    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $loop
+                ) | Out-Null
+            } catch {}
+        }
+    }
+    return $true
+}
+
+function Invoke-FbSplashFirmwareSetupRestart {
+    # Enter firmware setup. A plain /r fallback returns to the Audit service account.
+    # Set the UEFI boot-to-firmware bit first, then shutdown /r /fw. Reboot without
+    # /fw only after that bit is set, because that reboot still opens firmware setup.
+    $armed = $false
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'FbSplashEfiBoot').Type) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FbSplashEfiBoot {
+    const uint SE_PRIVILEGE_ENABLED = 0x2;
+    const uint TOKEN_ADJUST_PRIVILEGES = 0x20;
+    const uint TOKEN_QUERY = 0x8;
+    [StructLayout(LayoutKind.Sequential)] struct LUID { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct LA { public LUID Luid; public uint Attr; }
+    [StructLayout(LayoutKind.Sequential)] struct TP { public uint Count; public LA Priv; }
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string sys, string name, out LUID luid);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool dis, ref TP tp, uint len, IntPtr prev, IntPtr ret);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern bool SetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern uint GetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    public static bool Arm() {
+        IntPtr tok;
+        if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out tok)) return false;
+        LUID luid;
+        if (!LookupPrivilegeValue(null, "SeSystemEnvironmentPrivilege", out luid)) return false;
+        TP tp = new TP();
+        tp.Count = 1;
+        tp.Priv.Luid = luid;
+        tp.Priv.Attr = SE_PRIVILEGE_ENABLED;
+        if (!AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;
+        byte[] cur = new byte[8];
+        uint n = GetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+        if (n == 0) cur = new byte[8];
+        cur[0] = (byte)(cur[0] | 1);
+        return SetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+    }
+}
+'@ -ErrorAction Stop | Out-Null
+        }
+        $armed = [bool][FbSplashEfiBoot]::Arm()
+    } catch {
+        $armed = $false
+    }
+    try { Write-SplashLog ("Restart to BIOS: OsIndications boot-to-firmware={0}" -f $armed) 'INFO' } catch {}
+    if (Get-Command Set-FbSplashBusyOverlay -ErrorAction SilentlyContinue) {
+        Set-FbSplashBusyOverlay 'Please wait - opening firmware setup...'
+    }
+    $proc = $null
+    if (Get-Command Invoke-FbSplashIssueShutdown -ErrorAction SilentlyContinue) {
+        $proc = Invoke-FbSplashIssueShutdown -Kind 'firmware'
+    }
+    $script:FbSplashFwArmed = $armed
+    $script:FbSplashFwProc = $proc
+    $script:FbSplashFwFallbackTried = $false
+    $script:FbSplashFwDeadline = [datetime]::UtcNow.AddSeconds(12)
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(400)
+    $timer.Add_Tick({
+        try {
+            $started = $false
+            try { $started = [bool][System.Environment]::HasShutdownStarted } catch {}
+            if ($started) {
+                try { $script:FbSplashFwTimer.Stop() } catch {}
+                return
+            }
+            $p = $script:FbSplashFwProc
+            $exited = $false
+            $ec = 0
+            if ($p) {
+                try { $p.Refresh() } catch {}
+                try { $exited = [bool]$p.HasExited } catch { $exited = $true }
+                if ($exited) { try { $ec = [int]$p.ExitCode } catch { $ec = 1 } }
+            } else {
+                $exited = $true
+                $ec = 1
+            }
+            $giveUp = [datetime]::UtcNow -ge [datetime]$script:FbSplashFwDeadline
+            $failed = ((-not $p) -or ($exited -and $ec -ne 0) -or ($giveUp -and -not $exited))
+            if (-not $script:FbSplashFwFallbackTried -and $failed) {
+                $script:FbSplashFwFallbackTried = $true
+                if ($script:FbSplashFwArmed) {
+                    try { Write-SplashLog 'Restart to BIOS: firmware bit is set. Restarting into firmware setup.' 'WARN' } catch {}
+                    if (Get-Command Invoke-FbSplashIssueShutdown -ErrorAction SilentlyContinue) {
+                        [void](Invoke-FbSplashIssueShutdown -Kind 'restart')
+                    }
+                    return
+                }
+                try { $script:FbSplashFwTimer.Stop() } catch {}
+                try { Write-SplashLog 'Restart to BIOS failed. Firmware bit was not set. Staying on this screen.' 'ERROR' } catch {}
+                if (Get-Command Set-FbSplashBusyOverlay -ErrorAction SilentlyContinue) {
+                    Set-FbSplashBusyOverlay 'Firmware setup did not start. Turn the device off and use the firmware key at power-on.'
+                }
+                try { if ($statusNoticeRestartBtn) { $statusNoticeRestartBtn.IsEnabled = $true } } catch {}
+                try { if ($statusNoticeFirmwareBtn) { $statusNoticeFirmwareBtn.IsEnabled = $true } } catch {}
+            }
+        } catch {}
+    })
+    $script:FbSplashFwTimer = $timer
+    $timer.Start()
+}
+
 function Invoke-FbSplashHardwareFailRestart {
     param([switch]$Firmware)
-    try {
-        if (Get-Command Start-FbSplashTechRestart -ErrorAction SilentlyContinue) {
-            Start-FbSplashTechRestart -Firmware:$Firmware
-            return
-        }
-    } catch {}
-    try {
-        if (Get-Command Invoke-FbSplashIssueShutdown -ErrorAction SilentlyContinue) {
-            $kind = if ($Firmware) { 'firmware' } else { 'restart' }
-            [void](Invoke-FbSplashIssueShutdown -Kind $kind)
-            return
-        }
-    } catch {}
-    $shutdown = Join-Path $env:SystemRoot 'System32\shutdown.exe'
-    if (-not (Test-Path -LiteralPath $shutdown)) { $shutdown = 'shutdown.exe' }
-    $shutArgs = if ($Firmware) { @('/r', '/fw', '/f', '/t', '0') } else { @('/r', '/f', '/t', '0') }
-    try { Start-Process -FilePath $shutdown -ArgumentList $shutArgs -WindowStyle Hidden -ErrorAction Stop | Out-Null } catch {}
+    try { if ($statusNoticeRestartBtn) { $statusNoticeRestartBtn.IsEnabled = $false } } catch {}
+    try { if ($statusNoticeFirmwareBtn) { $statusNoticeFirmwareBtn.IsEnabled = $false } } catch {}
+    if ($statusNoticeTitle) { try { $statusNoticeTitle.Text = 'Sealing' } catch {} }
+    if ($statusNoticeDetail) {
+        try { $statusNoticeDetail.Text = $(if ($Firmware) { 'Opening firmware setup.' } else { 'Opening Windows setup.' }) } catch {}
+    }
+    if ($statusNoticeFailActions) { try { $statusNoticeFailActions.Visibility = [System.Windows.Visibility]::Collapsed } catch {} }
+    if (-not (Invoke-FbSplashRequestHardwareFailSeal -Firmware:$Firmware)) {
+        if ($statusNoticeDetail) { try { $statusNoticeDetail.Text = 'Seal did not start.' } catch {} }
+        if ($statusNoticeFailActions) { try { $statusNoticeFailActions.Visibility = [System.Windows.Visibility]::Visible } catch {} }
+        try { if ($statusNoticeRestartBtn) { $statusNoticeRestartBtn.IsEnabled = $true } } catch {}
+        try { if ($statusNoticeFirmwareBtn) { $statusNoticeFirmwareBtn.IsEnabled = $true } } catch {}
+    }
 }
 
 function Get-FbSplashRebootCount {
@@ -3171,27 +3357,27 @@ try {
 function Get-FbSplashShortStatusLine {
     param([string]$PhaseOrPass)
     $p = if ([string]::IsNullOrWhiteSpace($PhaseOrPass)) { '' } else { $PhaseOrPass.Trim() }
-    if ($p.Length -eq 0 -or $p -eq 'Startup' -or $p -eq 'Preparing') { return 'Preparing your computer' }
-    if ($p -eq 'Network') { return 'Waiting for network connection' }
+    if ($p.Length -eq 0 -or $p -eq 'Startup' -or $p -eq 'Preparing') { return 'Preparing' }
+    if ($p -eq 'Network') { return 'Waiting for network' }
     if ($p -eq 'Installing' -or $p -eq 'Install') { return 'Installing' }
-    if ($p -eq 'Downloading' -or $p -eq 'Download') { return 'Downloading and installing updates' }
+    if ($p -eq 'Downloading' -or $p -eq 'Download') { return 'Downloading' }
     if ($p -eq 'Completed') { return 'Completed' }
     if ($p -eq 'Scanning' -or $p -eq 'Checking') { return 'Checking for updates' }
     if ($p -eq 'Verifying' -or $p -eq 'FinalCheck') { return 'Verifying updates' }
-    if ($p -eq 'ApplyingUpdates' -or $p -match '(?i)applying') { return 'Windows is applying updates - please wait' }
-    if ($p -eq 'ManualRestart') { return 'Manual restart required' }
-    if ($p -eq 'Stopped') { return 'Updates stopped by technician' }
-    if ($p -eq 'Skipped') { return 'Updating skipped' }
+    if ($p -eq 'ApplyingUpdates' -or $p -match '(?i)applying') { return 'Applying updates' }
+    if ($p -eq 'ManualRestart') { return 'Restart required' }
+    if ($p -eq 'Stopped') { return 'Stopped' }
+    if ($p -eq 'Skipped') { return 'Skipped' }
     if ($p -eq 'Waiting' -or $p -eq 'preparing-handoff') { return 'Waiting' }
-    if ($p -eq 'HardwareGate') { return 'Starting hardware checks' }
-    if ($p -eq 'HardwareChecks' -or $p -eq 'running-checks') { return 'Running hardware checks' }
+    if ($p -eq 'HardwareGate') { return 'Hardware checks' }
+    if ($p -eq 'HardwareChecks' -or $p -eq 'running-checks') { return 'Checking hardware' }
     if ($p -eq 'HardwarePass' -or $p -eq 'checks-pass') { return 'Hardware passed' }
-    if ($p -eq 'HardwareFail' -or $p -eq 'checks-fail') { return 'Hardware failed' }
-    if ($p -eq 'OperatorGate' -or $p -eq 'close-wait') { return 'Opening operator gate' }
+    if ($p -eq 'HardwareFail' -or $p -eq 'checks-fail') { return 'Hardware check failed' }
+    if ($p -eq 'OperatorGate' -or $p -eq 'close-wait') { return 'Waiting on you' }
     if ($p -eq 'Sealing' -or $p -eq 'sealing' -or $p -eq 'gate-fail-restart') { return 'Sealing' }
-    if ($p -eq 'Rebooting' -or $p -eq 'restart-for-checks' -or $p -match '(?i)^reboot') { return 'Restarting to continue' }
-    if ($p -match '(?i)handoff|sysprep|oobe|hardware.?gate') { return 'Starting hardware checks' }
-    return 'Downloading and installing updates'
+    if ($p -eq 'Rebooting' -or $p -eq 'restart-for-checks' -or $p -match '(?i)^reboot') { return 'Restarting' }
+    if ($p -match '(?i)handoff|sysprep|oobe|hardware.?gate') { return 'Hardware checks' }
+    return 'Downloading'
 }
 
 function Resolve-FbSplashDisplayPhase {
@@ -3203,6 +3389,17 @@ function Resolve-FbSplashDisplayPhase {
     if (-not $State) { return '' }
     $phase = [string]$State.Phase
     $updatedAt = [string]$State.UpdatedAt
+    if ($State.PriorBoot) {
+        $script:FbSplashCompletedLatch = $false
+        $script:FbSplashLastStatusUpdatedAt = $updatedAt
+        return 'Checking'
+    }
+    $stateMsg = [string]$State.Message
+    if (($phase -eq 'Rebooting' -or $phase -eq 'restart-for-checks') -and $stateMsg -match '(?i)settle|waiting for windows') {
+        $script:FbSplashCompletedLatch = $false
+        $script:FbSplashLastStatusUpdatedAt = $updatedAt
+        return 'Waiting'
+    }
     if (Test-FbSplashAuditStatusPhase -Phase $phase) {
         $script:FbSplashCompletedLatch = $false
         $script:FbSplashLastStatusUpdatedAt = $updatedAt
@@ -3249,87 +3446,85 @@ function Get-FbSplashHandoffCopyForPhase {
     $p = if ([string]::IsNullOrWhiteSpace($Phase)) { '' } else { $Phase.Trim() }
     $copy = @{
         Eyebrow = 'STATUS'
-        Header  = 'Preparing hardware checks'
-        Detail  = 'Updates are complete. FirstBase will verify Wi-Fi, camera, and sound, then open YouTube or Settings.'
-        Status  = 'Preparing hardware checks'
-        Warning = 'Do not disconnect power. Hardware checks run in this session.'
+        Header  = 'Hardware checks'
+        Detail  = 'Wi-Fi, camera, and sound.'
+        Status  = 'Hardware checks'
+        Warning = ''
     }
     switch -Regex ($p) {
         '^(Skipped)$' {
-            $copy.Eyebrow = 'UPDATING SKIPPED'
-            $copy.Header  = 'Windows Update skipped'
-            $copy.Detail  = 'This destage did not run Windows Update. Hardware handoff is next (probes auto-pass unless you start real checks from fb-im).'
-            $copy.Status  = 'Updating skipped'
-            $copy.Warning = 'Use Start Hardware Checks in fb-im for real Wi-Fi, sound, and camera probes.'
+            $copy.Eyebrow = 'SKIPPED'
+            $copy.Header  = 'Updates skipped'
+            $copy.Detail  = 'Hardware checks are next.'
+            $copy.Status  = 'Skipped'
+            $copy.Warning = ''
         }
         '^(Waiting|preparing-handoff)$' {
             $copy.Eyebrow = 'WAITING'
-            $copy.Header  = 'Waiting for Windows to settle'
-            $copy.Detail  = 'Updates are finishing. Hardware checks are next.'
+            $copy.Header  = 'Waiting for Windows'
+            $copy.Detail  = 'Hardware checks are next.'
             $copy.Status  = 'Waiting'
             $copy.Warning = ''
         }
         '^(restart-for-checks)$' {
             $copy.Eyebrow = 'RESTARTING'
-            $copy.Header  = 'Restarting to continue preparation'
-            $copy.Detail  = 'Windows still needs a restart before hardware checks can finish in this session.'
-            $copy.Status  = 'Restarting to continue'
-            $copy.Warning = 'Leave the device powered on. Hardware checks continue after restart.'
+            $copy.Header  = 'Restarting'
+            $copy.Detail  = 'Hardware checks continue after restart.'
+            $copy.Status  = 'Restarting'
+            $copy.Warning = ''
         }
         '^(HardwareGate)$' {
-            $copy.Eyebrow = 'HARDWARE CHECKS'
-            $copy.Header  = 'Starting hardware checks'
-            $copy.Detail  = 'Updates are complete. FirstBase is starting Wi-Fi, camera, and sound probes.'
-            $copy.Status  = 'Starting hardware checks'
-            $copy.Warning = 'Do not disconnect power. Hardware checks run in this session.'
+            $copy.Eyebrow = 'HARDWARE'
+            $copy.Header  = 'Hardware checks'
+            $copy.Detail  = 'Wi-Fi, camera, and sound.'
+            $copy.Status  = 'Hardware checks'
+            $copy.Warning = ''
         }
         '^(HardwareChecks|running-checks)$' {
             $copy.Eyebrow = 'HARDWARE'
             $copy.Header  = 'Checking hardware'
             $copy.Detail  = 'Wi-Fi, camera, and sound.'
-            $copy.Status  = 'Running hardware checks'
+            $copy.Status  = 'Checking hardware'
             $copy.Warning = ''
         }
         '^(HardwarePass|checks-pass)$' {
             $copy.Eyebrow = 'HARDWARE'
-            $copy.Header  = 'Hardware looks good'
-            $copy.Detail  = 'A video will open next. Close it when you are finished.'
+            $copy.Header  = 'Hardware passed'
+            $copy.Detail  = 'Close the video when you are finished.'
             $copy.Status  = 'Hardware passed'
             $copy.Warning = ''
         }
         '^(HardwareFail|checks-fail)$' {
             $copy.Eyebrow = 'HARDWARE'
             $copy.Header  = 'Hardware check failed'
-            $copy.Detail  = 'This device will not auto-seal. The desktop will open. Fix hardware or firmware, then restart or open firmware setup. Seal manually from fb-im when checks pass.'
-            $copy.Status  = 'Hardware failed'
-            $copy.Warning = 'FirstBase does not continue to customer setup until checks pass.'
+            $copy.Detail  = ''
+            $copy.Status  = 'Hardware check failed'
+            $copy.Warning = ''
         }
         '^(OperatorGate|close-wait)$' {
-            $copy.Eyebrow = 'WAITING ON YOU'
-            $copy.Header  = 'Close the window to continue'
-            $copy.Detail  = 'Close the video or Settings when you are done.'
-            $copy.Status  = 'Opening operator gate'
+            $copy.Eyebrow = 'WAITING'
+            $copy.Header  = 'Close the window'
+            $copy.Detail  = 'FirstBase continues after it closes.'
+            $copy.Status  = 'Waiting on you'
             $copy.Warning = ''
         }
         '^(Sealing|sealing)$' {
             $copy.Eyebrow = 'SEALING'
-            $copy.Header  = 'Finishing up'
-            $copy.Detail  = 'The computer will restart into Windows setup.'
+            $copy.Header  = 'Sealing'
+            $copy.Detail  = 'Opening Windows setup.'
             $copy.Status  = 'Sealing'
             $copy.Warning = ''
         }
         '^(gate-fail-restart)$' {
-            $copy.Eyebrow = 'HARDWARE CHECK FAILED'
-            $copy.Header  = 'Restarting after a failed check'
-            $copy.Detail  = 'Scripts are being removed (logs and markers stay). The device will restart into Windows setup (OOBE).'
+            $copy.Eyebrow = 'SEALING'
+            $copy.Header  = 'Sealing'
+            $copy.Detail  = 'Opening Windows setup.'
             $copy.Status  = 'Sealing'
-            $copy.Warning = 'Leave the device powered on. Restart into customer OOBE is in progress.'
+            $copy.Warning = ''
         }
     }
     $msg = [string]$Message
-    if ($msg -match '(?i)(\d+)\s*s\s*/\s*(\d+)\s*s') {
-        $copy.Detail = ($copy.Detail.TrimEnd('.') + ('. Waited {0}s of {1}s.' -f $Matches[1], $Matches[2]))
-    } elseif ($msg -match '(?i)hardware checks:\s*(sound|camera|wi-?fi|pnp|microphone|speakers)') {
+    if ($msg -match '(?i)hardware checks:\s*(sound|camera|wi-?fi|pnp|microphone|speakers)') {
         $probe = $Matches[1]
         $copy.Header = ('Checking {0}' -f $probe)
         $copy.Detail = 'Wi-Fi, camera, and sound.'
@@ -3340,16 +3535,16 @@ function Get-FbSplashHandoffCopyForPhase {
         if ($msg -match '(?i)youtube' -and $msg -match '(?i)settings') {
             # Keep the generic operator-gate copy (YouTube pass or Settings fail).
         } elseif ($msg -match '(?i)youtube') {
-            $copy.Header = 'Opening a private YouTube window'
-            $copy.Detail = 'Hardware passed. Close the YouTube window when you are done to seal and restart into Windows setup.'
-            $copy.Status = 'Opening operator gate'
+            $copy.Header = 'Close the video'
+            $copy.Detail = 'Windows setup starts after it closes.'
+            $copy.Status = 'Waiting on you'
         } elseif ($msg -match '(?i)settings') {
-            $copy.Header = 'Opening Windows Settings'
-            $copy.Detail = 'Close Settings when you are done. FirstBase continues after that window closes.'
-            $copy.Status = 'Opening operator gate'
+            $copy.Header = 'Close Settings'
+            $copy.Detail = 'FirstBase continues after it closes.'
+            $copy.Status = 'Waiting on you'
         } elseif ($msg -match '(?i)seal the device from fb-im') {
             $copy.Header = 'Hardware passed'
-            $copy.Detail = 'Hardware checks passed. Seal the device from fb-im when you are ready. Walking away does not shut the device down.'
+            $copy.Detail = 'Seal the device from fb-im.'
             $copy.Status = 'Hardware passed'
         }
     }
@@ -3368,6 +3563,7 @@ function Hide-FbSplashStatusNotice {
     Hide-FbSplashHardwareFailPanel
     $script:FbSplashNoticeOpen = $false
     $script:FbSplashNoticeSig = ''
+    $script:FbSplashNoticeMotion = ''
     if ($updatesWrap) { try { $updatesWrap.Visibility = [System.Windows.Visibility]::Visible } catch {} }
     try {
         $spin = $window.TryFindResource('StatusNoticeSpinStory')
@@ -3478,14 +3674,14 @@ function Start-FbSplashSettleCountdown {
             $left = [int]$script:FbSplashSettleRemain
             if ($left -le 0) {
                 Stop-FbSplashNoticeTimers
-                if ($statusNoticeTitle) { $statusNoticeTitle.Text = 'Restart is taking too long' }
-                if ($statusNoticeDetail) { $statusNoticeDetail.Text = 'It is past the expected time. The computer should have restarted.' }
+                if ($statusNoticeTitle) { $statusNoticeTitle.Text = 'Still waiting' }
+                if ($statusNoticeDetail) { $statusNoticeDetail.Text = 'Windows has not finished yet.' }
                 if ($statusNoticeTimer) { $statusNoticeTimer.Text = '0:00' }
                 if ($statusNoticeHost) { $statusNoticeHost.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FFEF5350') }
                 if ($statusNoticeTitle) { $statusNoticeTitle.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FFEF5350') }
                 if ($statusNoticeTimer) { $statusNoticeTimer.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FFEF5350') }
                 if ($statusNoticeSpinner) { $statusNoticeSpinner.Visibility = [System.Windows.Visibility]::Collapsed }
-                try { Set-FbSplashPassStatus -Text 'Restart is taking too long' -Phase 'Waiting' } catch {}
+                try { Set-FbSplashPassStatus -Text 'Waiting' -Phase 'Waiting' } catch {}
                 return
             }
             $m = [int][math]::Floor($left / 60)
@@ -3535,11 +3731,13 @@ function Show-FbSplashStatusNotice {
         [int]$CountdownSeconds = 180
     )
     if (-not $statusNoticeHost) { return }
-    $sig = '{0}|{1}|{2}|{3}' -f $Kind, $Title, $Detail, [bool]$Spinner
-    $same = ($script:FbSplashNoticeSig -eq $sig)
+    # Motion follows the card kind. A new second on the timer must not rebuild it.
+    $motionKey = [string]$Kind
+    $sameMotion = ($script:FbSplashNoticeMotion -eq $motionKey) -and ($statusNoticeHost.Visibility -eq [System.Windows.Visibility]::Visible)
     $script:FbSplashNoticeKind = $Kind
     $script:FbSplashNoticeOpen = $true
-    $script:FbSplashNoticeSig = $sig
+    $script:FbSplashNoticeMotion = $motionKey
+    $script:FbSplashNoticeSig = $motionKey
     if ($handoffCopyHost) { try { $handoffCopyHost.Visibility = [System.Windows.Visibility]::Collapsed } catch {} }
     if ($updatesPlaceholder) { try { $updatesPlaceholder.Visibility = [System.Windows.Visibility]::Collapsed } catch {} }
     if ($statusNoticeTitle) { $statusNoticeTitle.Text = [string]$Title }
@@ -3564,19 +3762,26 @@ function Show-FbSplashStatusNotice {
         $statusNoticeTimer.Visibility = $(if ($Countdown) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed })
     }
     $statusNoticeHost.Visibility = [System.Windows.Visibility]::Visible
-    try {
-        $spin = $window.TryFindResource('StatusNoticeSpinStory')
-        if ($Spinner -and $spin) { $spin.Begin($window, $true) }
-        elseif ($spin) { $spin.Stop($window) }
-    } catch {}
-    if (-not $same) { Start-FbSplashNoticeMotion -Kind $Kind }
+    if (-not $sameMotion) {
+        try {
+            $spin = $window.TryFindResource('StatusNoticeSpinStory')
+            if ($Spinner -and $spin) { $spin.Begin($window, $true) }
+            elseif ($spin) { $spin.Stop($window) }
+        } catch {}
+        Start-FbSplashNoticeMotion -Kind $Kind
+    }
     if ($Countdown) { Start-FbSplashSettleCountdown -Seconds $CountdownSeconds }
     elseif ($Kind -ne 'Settle') {
         try { if ($script:FbSplashSettleTimer) { $script:FbSplashSettleTimer.Stop() } } catch {}
         $script:FbSplashSettleTimer = $null
     }
     if ($Kind -eq 'Checks' -and $script:Preview) { Start-FbSplashHardwareCycle }
-    if ($updatesWrap) { try { $updatesWrap.Visibility = [System.Windows.Visibility]::Collapsed } catch {} }
+    $coverList = $Kind -match '^(?i)(Failed|Seal|Gate|Passed|Restart|Checks)$'
+    if ($updatesWrap) {
+        try {
+            $updatesWrap.Visibility = $(if ($coverList) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible })
+        } catch {}
+    }
 }
 
 function Clear-FbSplashHandoffLayout {
@@ -3797,7 +4002,8 @@ function Get-FbSplashRowStatusForPhase {
     $queued = $s -match '(?i)^(Pending install|Queued)$'
     $settle = $s -match '(?i)^Waiting$'
     if ($p -eq 'Waiting' -or $p -eq 'preparing-handoff') {
-        if ($inflight -or $queued) { return 'Waiting' }
+        # Settle is not a restart. Pending restart / Rebooting on a row is the previous pass.
+        if ($inflight -or $queued -or $s -match '(?i)restart|reboot') { return 'Waiting' }
         return $s
     }
     if ($p -eq 'Rebooting' -or $p -eq 'ManualRestart' -or $p -eq 'restart-for-checks') {
@@ -4124,15 +4330,7 @@ function Get-StatusFromStateFile {
     if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
     try {
         $obj = $raw | ConvertFrom-Json -ErrorAction Stop
-        if (Test-FbSplashStatusIsPriorBoot -StatusObject $obj) {
-            return [pscustomobject]@{
-                Phase     = 'Checking'
-                Message   = ''
-                UpdatedAt = ''
-                Updates   = @()
-                PriorBoot = $true
-            }
-        }
+        $priorBoot = [bool](Test-FbSplashStatusIsPriorBoot -StatusObject $obj)
         $updates = @()
         foreach ($u in @($obj.updates)) {
             if (-not $u) { continue }
@@ -4141,7 +4339,16 @@ function Get-StatusFromStateFile {
                 continue
             }
             $rawStatus = [string]$u.Status
-            $displayStatus = Get-FbSplashRowStatusForPhase -Status $rawStatus -Phase ([string]$obj.phase)
+            $rowDetail = ''
+            try { $rowDetail = [string]$u.Detail } catch { $rowDetail = '' }
+            if ($rowDetail -match '(?i)will settle on first user logon' -and $rawStatus -match '(?i)^(Completed|Done)$') {
+                $rawStatus = 'Pending restart'
+            }
+            $rowPhase = [string]$obj.phase
+            if ($priorBoot -or (($rowPhase -match '(?i)^(Rebooting|restart-for-checks)$') -and ([string]$obj.message -match '(?i)settle|waiting for windows'))) {
+                $rowPhase = 'Waiting'
+            }
+            $displayStatus = Get-FbSplashRowStatusForPhase -Status $rawStatus -Phase $rowPhase
             $visual = Get-StatusVisual -Status $displayStatus
             $updates += [pscustomobject]@{
                 Title   = (Convert-FbSplashTextToAscii -Text ([string]$u.Title))
@@ -4160,7 +4367,7 @@ function Get-StatusFromStateFile {
             Message   = [string]$obj.message
             UpdatedAt = $updatedAt
             Updates   = @($updates)
-            PriorBoot = $false
+            PriorBoot = $priorBoot
         }
     } catch {
         return $null
@@ -4177,19 +4384,24 @@ function Set-FbSplashStatusSurfaceFromPhase {
     $displayPhase = if ([string]::IsNullOrWhiteSpace($DisplayPhase)) { '' } else { $DisplayPhase.Trim() }
     $stateMsg = [string]$Message
     if ($displayPhase -eq 'ManualRestart') {
-        Show-FbSplashStatusNotice -Kind 'Restart' -Title 'Manual restart required' -Detail 'The computer is stopped. Restart it to continue.' -Accent '#FFEF5350'
+        Show-FbSplashStatusNotice -Kind 'Restart' -Title 'Restart required' -Detail 'Restart the computer to continue.' -Accent '#FFEF5350'
         return
     }
     if ($PriorBoot -and -not $HasRows) {
-        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Checking Updates after reboot' -Detail 'This can take a few minutes.' -Spinner -Accent '#FF4FC3F7'
+        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Checking for updates' -Detail '' -Spinner -Accent '#FF4FC3F7'
         return
     }
     if ($displayPhase -match '^(?i)(Rebooting|restart-for-checks)$') {
-        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Restarting to continue' -Detail 'Leave the device powered on.' -Spinner -Accent '#FF4FC3F7'
+        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Restarting' -Detail '' -Spinner -Accent '#FF4FC3F7'
         return
     }
-    if ($displayPhase -match '^(?i)(Verifying|FinalCheck)$') {
-        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying installed updates' -Detail 'This can take a few minutes.' -Spinner -Accent '#FF22D3EE'
+    if (-not $HasRows -and $displayPhase -match '^(?i)(Verifying|FinalCheck)$') {
+        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying updates' -Detail '' -Spinner -Accent '#FF22D3EE'
+        return
+    }
+    if ($HasRows -and $displayPhase -match '^(?i)(Waiting|preparing-handoff|Verifying|FinalCheck|Checking|Scanning)$') {
+        # The update list stays. Do not cover it with a notice that rebuilds every tick.
+        Clear-FbSplashHandoffLayout
         return
     }
     if (Test-FbSplashAuditStatusPhase -Phase $displayPhase) {
@@ -4197,11 +4409,10 @@ function Set-FbSplashStatusSurfaceFromPhase {
         return
     }
     if (-not $HasRows -and $displayPhase -match '^(?i)(Checking|Scanning)$') {
-        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Checking for updates' -Detail 'This process can take 2 - 5 minutes.' -Spinner -Accent '#FF22D3EE'
+        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Checking for updates' -Detail '' -Spinner -Accent '#FF22D3EE'
         return
     }
     if (-not $HasRows) {
-        # Keep a styled notice for empty update lists; do not Clear into plain placeholder.
         try { Show-FbSplashEmptyUpdatesSpinnerIfNeeded -Phase $displayPhase } catch {}
         return
     }
@@ -4297,28 +4508,28 @@ function Get-FbSplashUpdateCardMetrics {
 function Get-FbSplashEmptyUpdatesPlaceholderText {
     param([string]$Phase = '')
     $p = if ([string]::IsNullOrWhiteSpace($Phase)) { [string]$script:FbSplashActivityPhase } else { $Phase.Trim() }
-    if ($p -match '^(?i)(Verifying|FinalCheck)$') { return 'Verifying installed updates' }
-    if ($p -match '^(?i)(Waiting|preparing-handoff)$') { return 'Waiting for Windows to settle; hardware checks are next' }
-    if ($p -match '^(?i)(Rebooting|restart-for-checks)$') { return 'Restarting to continue updates' }
-    if ($p -match '^(?i)(HardwareGate|HardwareChecks|running-checks)$') { return 'Hardware checks in progress' }
-    return "Waiting for this boot's updates"
+    if ($p -match '^(?i)(Verifying|FinalCheck)$') { return 'Verifying updates' }
+    if ($p -match '^(?i)(Waiting|preparing-handoff)$') { return 'Waiting for Windows' }
+    if ($p -match '^(?i)(Rebooting|restart-for-checks)$') { return 'Restarting' }
+    if ($p -match '^(?i)(HardwareGate|HardwareChecks|running-checks)$') { return 'Checking hardware' }
+    return 'Checking for updates'
 }
 
 function Show-FbSplashEmptyUpdatesSpinnerIfNeeded {
     param([string]$Phase = '')
     if ($script:FbSplashHandoffLayoutActive) { return }
     $p = if ([string]::IsNullOrWhiteSpace($Phase)) { [string]$script:FbSplashActivityPhase } else { $Phase.Trim() }
+    if ($script:FbSplashNoticeOpen) { return }
     if ($p -match '^(?i)(Verifying|FinalCheck)$') {
-        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying installed updates' -Detail 'This can take a few minutes.' -Spinner -Accent '#FF22D3EE'
+        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying updates' -Detail '' -Spinner -Accent '#FF22D3EE'
     } elseif ($p -match '^(?i)(Rebooting|restart-for-checks)$') {
-        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Restarting to continue' -Detail 'Leave the device powered on.' -Spinner -Accent '#FF4FC3F7'
+        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Restarting' -Detail '' -Spinner -Accent '#FF4FC3F7'
     } elseif ($p -match '^(?i)(Waiting|preparing-handoff)$') {
-        Show-FbSplashStatusNotice -Kind 'Settle' -Title 'Waiting for Windows to settle' -Detail 'Hardware checks are next.' -Spinner -Accent '#FF22D3EE'
+        Show-FbSplashStatusNotice -Kind 'Settle' -Title 'Waiting for Windows' -Detail 'Hardware checks are next.' -Spinner -Countdown -Accent '#FF22D3EE'
     } elseif ($p -match '^(?i)(HardwareGate|HardwareChecks|running-checks)$') {
-        Show-FbSplashStatusNotice -Kind 'Checks' -Title 'Running hardware checks' -Detail 'Wi-Fi, camera, and sound.' -Spinner -Accent '#FF22D3EE'
+        Show-FbSplashStatusNotice -Kind 'Checks' -Title 'Checking hardware' -Detail 'Wi-Fi, camera, and sound.' -Spinner -Accent '#FF22D3EE'
     } else {
-        # Never leave the bare UpdatesPlaceholder TextBlock as the only status.
-        Show-FbSplashStatusNotice -Kind 'Boot' -Title "Waiting for this boot's updates" -Detail 'Checking for updates after startup.' -Spinner -Accent '#FF4FC3F7'
+        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Checking for updates' -Detail '' -Spinner -Accent '#FF4FC3F7'
     }
 }
 
@@ -4328,7 +4539,8 @@ function Update-FbSplashUpdateCards {
     $list = @()
     if ($null -ne $Items) { $list = @($Items | Where-Object { $_ }) }
     if ($list.Count -eq 0) {
-        $script:FbSplashCardSig = ''
+        if ($script:FbSplashCardSig -eq 'empty' -and $script:FbSplashNoticeOpen) { return }
+        $script:FbSplashCardSig = 'empty'
         try { $updatesWrap.Children.Clear() } catch {}
         $phaseForEmpty = [string]$script:FbSplashActivityPhase
         try { Show-FbSplashEmptyUpdatesSpinnerIfNeeded -Phase $phaseForEmpty } catch {}
@@ -4349,10 +4561,26 @@ function Update-FbSplashUpdateCards {
     } catch {}
     $parts = New-Object System.Collections.Generic.List[string]
     foreach ($item in $list) {
-        [void]$parts.Add(('{0}|{1}|{2}' -f [string]$item.Title, [string]$item.Status, [string]$item.StatusColor))
+        $stable = ([string]$item.Status) -replace '(?i)\s+\d+\s*MB\s*/\s*\d+\s*MB', ''
+        [void]$parts.Add(('{0}|{1}|{2}' -f [string]$item.Title, $stable.Trim(), [string]$item.StatusColor))
     }
     $sig = ('{0}|{1}|{2}|{3}' -f $list.Count, $metrics.Bucket, $metrics.W, ($parts -join "`n"))
-    if ($sig -eq $script:FbSplashCardSig -and $updatesWrap.Children.Count -eq $list.Count) { return }
+    if ($sig -eq $script:FbSplashCardSig -and $updatesWrap.Children.Count -eq $list.Count) {
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            try {
+                $card = $updatesWrap.Children[$i]
+                $stack = $card.Child
+                if ($stack -and $stack.Children.Count -ge 2) {
+                    $statusLabel = [string]$list[$i].Status
+                    if ($statusLabel -match '(?i)^failed\b' -or $statusLabel -match '(?i)install error' -or $statusLabel -match '(?i)apply error') {
+                        $statusLabel = 'Error'
+                    }
+                    if ($stack.Children[1].Text -ne $statusLabel) { $stack.Children[1].Text = $statusLabel }
+                }
+            } catch {}
+        }
+        return
+    }
     $script:FbSplashCardSig = $sig
     try { $updatesWrap.Children.Clear() } catch {}
     $white = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(232, 244, 255))

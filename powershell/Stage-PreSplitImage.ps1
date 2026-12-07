@@ -77,7 +77,8 @@
   Explicit Windows install media folder (SkipISO / UUP convert output). When set
   and the folder contains sources\install.wim or sources\install.esd, the ISO is
   not mounted; that tree is used for split/copy. imageVersion slug comes from the
-  folder/ISO name + edition; trailing stamp is staging UTC (Get-LWImageVersionId).
+  folder/ISO name + edition; trailing stamp is the Windows image build time
+  (Resolve-LWImageBuildStamp), not the staging clock.
 
 .PARAMETER WindowsEdition
   Home or Pro. Selects ISO by filename token (home/pro) and writes a PreSplit\<imageVersion>\ folder.
@@ -133,7 +134,9 @@ param(
     [switch] $DeepHash,
     [string] $AppResourcesPath = '',
     # Prefer a durable work root (e.g. UI export\.keyes-work) over %TEMP%.
-    [string] $ScratchRoot = ''
+    [string] $ScratchRoot = '',
+    # Retail line slug from the builder (25h2, 24h2, win12). Empty keeps path detection.
+    [string] $ReleaseSlug = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -287,6 +290,28 @@ EmitPhase 'stage-mount'
 $isoItem = $null
 $useSourceDir = $false
 $sourceMediaRoot = ''
+$imageBuildUtc = [datetime]::MinValue
+$imageBuildSource = ''
+$imageOsBuild = ''
+
+function Set-StageImageVersionFromStamp {
+    param($Build)
+    if (-not $Build -or -not $Build.Utc) { return }
+    $script:imageBuildUtc = [datetime]$Build.Utc
+    if ($script:imageBuildUtc.Kind -ne [DateTimeKind]::Utc) {
+        $script:imageBuildUtc = $script:imageBuildUtc.ToUniversalTime()
+    }
+    $script:imageBuildSource = [string]$Build.Source
+    if ($Build.OsBuild) { $script:imageOsBuild = [string]$Build.OsBuild }
+    if ([string]::IsNullOrWhiteSpace($script:imageVersion)) { return }
+    if (-not (Get-Command -Name Update-LWImageVersionBuildStamp -ErrorAction SilentlyContinue)) { return }
+    $fresh = Update-LWImageVersionBuildStamp -ImageVersion $script:imageVersion -BuildUtc $script:imageBuildUtc
+    if ($fresh -and $fresh -ne $script:imageVersion) {
+        EmitLog ("pre-split: image build {0:yyyy-MM-dd} ({1}) folder {2}" -f $script:imageBuildUtc, $script:imageBuildSource, $fresh)
+        $script:imageVersion = $fresh
+        $script:Target = Join-Path $WriteRoot $fresh
+    }
+}
 if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
     if (-not (Test-Path -LiteralPath $SourceDir)) { EmitError "SourceDir not found: $SourceDir"; exit 1 }
     $srcDirItem = Get-Item -LiteralPath $SourceDir
@@ -339,6 +364,19 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
     # DirectoryInfo has no Length; use install image size for skip/manifest parity with ISO.
     $isoItem | Add-Member -NotePropertyName Length -NotePropertyValue ([long](Get-Item -LiteralPath $installForSize).Length) -Force
     $useSourceDir = $true
+    if (Get-Command -Name Resolve-LWImageBuildStamp -ErrorAction SilentlyContinue) {
+        try {
+            $earlyBuild = Resolve-LWImageBuildStamp -ImagePath $installForSize -HintRoot (Split-Path -Parent $srcDirItem.FullName)
+            if ($earlyBuild) {
+                $imageBuildUtc = [datetime]$earlyBuild.Utc
+                $imageBuildSource = [string]$earlyBuild.Source
+                $imageOsBuild = [string]$earlyBuild.OsBuild
+                EmitLog ("image build date {0:yyyy-MM-dd} from {1}" -f $imageBuildUtc.ToUniversalTime(), $imageBuildSource)
+            }
+        } catch {
+            EmitLog ("image build date lookup failed: {0}" -f $_.Exception.Message)
+        }
+    }
     EmitLog ('using SourceDir media tree {0} (arch={1} edition={2})' -f $srcDirItem.FullName, $wfUpper, $winEdition)
 } elseif (-not [string]::IsNullOrWhiteSpace($IsoPath)) {
     if (-not (Test-Path -LiteralPath $IsoPath)) { EmitError "IsoPath not found: $IsoPath"; exit 1 }
@@ -364,8 +402,8 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
 }
 
 # --- Compute image-version identity + target ----------------------------------
-# Trailing stamp is staging UTC (not ISO LastWriteTime). Reuse an existing set
-# that matches this source by name+size so skip/current does not mint a new
+# Trailing stamp is the Windows image build time when known. Reuse an existing
+# set that matches this source by name+size so skip/current does not mint a new
 # folder on every check.
 $imageVersion = $null
 $Target = $null
@@ -389,13 +427,16 @@ if (-not $Force -and (Get-Command -Name Get-LWPreSplitCandidateDirs -ErrorAction
         break
     }
 }
+$stampForId = [datetime]::UtcNow
+if ($imageBuildUtc -ne [datetime]::MinValue) { $stampForId = $imageBuildUtc }
 if ([string]::IsNullOrWhiteSpace($imageVersion)) {
-    # Folder staging: always mint release-edition[-M-D]-arch-stamp (not raw convert leaf slugs).
-    # ISO files keep Get-LWImageVersionId from the ISO basename.
+    # Folder staging: always mint release-edition-M-D-arch-stamp (not raw convert leaf slugs).
+    # ISO files keep Get-LWImageVersionId from the ISO basename, then the write path
+    # replaces the stamp with the install image build time.
     if ($useSourceDir -and (Get-Command -Name Get-LWCanonicalImageVersionId -ErrorAction SilentlyContinue)) {
-        $imageVersion = Get-LWCanonicalImageVersionId -Iso $isoItem -Edition $winEdition -Arch $wfUpper -StampUtc ([datetime]::UtcNow)
+        $imageVersion = Get-LWCanonicalImageVersionId -Iso $isoItem -Edition $winEdition -Arch $wfUpper -StampUtc $stampForId -ReleaseSlug $ReleaseSlug
     } else {
-        $imageVersion = Get-LWImageVersionId -Iso $isoItem -Edition $winEdition -StampUtc ([datetime]::UtcNow)
+        $imageVersion = Get-LWImageVersionId -Iso $isoItem -Edition $winEdition -StampUtc $stampForId
     }
     $Target = Join-Path $WriteRoot $imageVersion
 }
@@ -403,7 +444,7 @@ if ([string]::IsNullOrWhiteSpace($imageVersion)) {
 if ($useSourceDir -and (Get-Command -Name Test-LWPreSplitFolderMatches -ErrorAction SilentlyContinue) -and
     -not (Test-LWPreSplitFolderMatches -FolderName $imageVersion -Arch $bareArch -Edition $winEdition -RequireArchInName) -and
     (Get-Command -Name Get-LWCanonicalImageVersionId -ErrorAction SilentlyContinue)) {
-    $canon = Get-LWCanonicalImageVersionId -Iso $isoItem -Edition $winEdition -Arch $wfUpper -StampUtc ([datetime]::UtcNow)
+    $canon = Get-LWCanonicalImageVersionId -Iso $isoItem -Edition $winEdition -Arch $wfUpper -StampUtc $stampForId -ReleaseSlug $ReleaseSlug
     EmitLog ('pre-split: renaming set folder {0} -> {1} (folder staging naming convention)' -f $imageVersion, $canon)
     $imageVersion = $canon
     $Target = Join-Path $WriteRoot $imageVersion
@@ -496,8 +537,34 @@ if ($Force) {
 }
 
 if ($skipStaged) {
-    # Refresh current.json / version.json even when SWMs are skipped so remote
-    # SoT carries canonical imageBuildDate (heals UUP LastWrite folder stamps).
+    # Align the folder stamp and imageBuildDate to the Windows image build time
+    # without splitting again. producedUtc stays the original stage time.
+    try {
+        $syncHint = ''
+        $syncImg = ''
+        if ($useSourceDir) {
+            $syncImg = $installForSize
+            $syncHint = Split-Path -Parent $srcDirItem.FullName
+        } elseif ($isoItem) {
+            $syncImg = $isoItem.FullName
+            $syncHint = Split-Path -Parent $isoItem.FullName
+        }
+        if ($syncImg -and (Get-Command -Name Resolve-LWImageBuildStamp -ErrorAction SilentlyContinue) -and
+            (Get-Command -Name Sync-LWPreSplitSetImageDate -ErrorAction SilentlyContinue)) {
+            $syncBuild = Resolve-LWImageBuildStamp -ImagePath $syncImg -HintRoot $syncHint
+            if ($syncBuild) {
+                $synced = Sync-LWPreSplitSetImageDate -PreSplitRoot $WriteRoot -SetDir $Target -BuildUtc ([datetime]$syncBuild.Utc) `
+                    -Arch $wfUpper -Edition $winEdition -OsBuild ([string]$syncBuild.OsBuild)
+                if ($synced -and (Test-Path -LiteralPath $synced)) {
+                    $Target = $synced
+                    $imageVersion = [string](Split-Path -Leaf $synced)
+                    EmitLog ("image build date {0:yyyy-MM-dd} ({1}) set {2}" -f ([datetime]$syncBuild.Utc).ToUniversalTime(), $syncBuild.Source, $imageVersion)
+                }
+            }
+        }
+    } catch {
+        EmitLog ("image-date sync skipped: {0}" -f $_.Exception.Message)
+    }
     try {
         $nowUtcSkip = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         $updSkip = $nowUtcSkip
@@ -561,6 +628,20 @@ try {
         throw "no install.wim or install.esd found under '$isoSources' on the $where"
     }
     $originalSize = (Get-Item -LiteralPath $installImg).Length
+    $hintRoot = ''
+    if ($useSourceDir) {
+        try { $hintRoot = Split-Path -Parent $srcDirItem.FullName } catch { }
+    } elseif ($isoItem) {
+        try { $hintRoot = Split-Path -Parent $isoItem.FullName } catch { }
+    }
+    if (Get-Command -Name Resolve-LWImageBuildStamp -ErrorAction SilentlyContinue) {
+        try {
+            $liveBuild = Resolve-LWImageBuildStamp -ImagePath $installImg -HintRoot $hintRoot
+            Set-StageImageVersionFromStamp -Build $liveBuild
+        } catch {
+            EmitLog ("image build date lookup failed: {0}" -f $_.Exception.Message)
+        }
+    }
     $indexCount   = 1
     try {
         $imgInfo = @(Get-WindowsImage -ImagePath $installImg -ErrorAction SilentlyContinue)
@@ -689,6 +770,11 @@ try {
         mediaPackage              = $(if ($resolvedMediaSource -eq 'googleDrive') { $true } else { $false })
         createdUtc                = $nowUtc
         updatedUtc                = $nowUtc
+        producedUtc               = $nowUtc
+        imageBuildDate            = $(if ($imageBuildUtc -ne [datetime]::MinValue) { $imageBuildUtc.ToUniversalTime().ToString('yyyy-MM-dd') } else { '' })
+        imageBuildUtc             = $(if ($imageBuildUtc -ne [datetime]::MinValue) { $imageBuildUtc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } else { '' })
+        imageBuildSource          = $imageBuildSource
+        osBuild                   = $imageOsBuild
     }
     $manifestJson = $manifest | ConvertTo-Json -Depth 6
     [System.IO.File]::WriteAllText((Join-Path $tmpTarget 'presplit-manifest.json'), $manifestJson,
@@ -712,12 +798,16 @@ try {
 
     # -- Update current markers (root map + inside the set) ---------------------
     if (Get-Command -Name Write-LWPreSplitCurrentMarkers -ErrorAction SilentlyContinue) {
-        Write-LWPreSplitCurrentMarkers -PreSplitRoot $WriteRoot -SetDir $Target -Arch $wfUpper -Edition $winEdition -ImageVersion $imageVersion -UpdatedUtc $nowUtc
+        $builtYmd = ''
+        if ($imageBuildUtc -ne [datetime]::MinValue) { $builtYmd = $imageBuildUtc.ToUniversalTime().ToString('yyyy-MM-dd') }
+        Write-LWPreSplitCurrentMarkers -PreSplitRoot $WriteRoot -SetDir $Target -Arch $wfUpper -Edition $winEdition -ImageVersion $imageVersion -UpdatedUtc $nowUtc -ImageBuildDate $builtYmd -OsBuild $imageOsBuild
     } else {
         $currentMarker = Join-Path $Target 'current'
         $ymd = ''
-        if (Get-Command -Name Get-LWCanonicalImageBuildDateYmd -ErrorAction SilentlyContinue) {
-            $ymd = [string](Get-LWCanonicalImageBuildDateYmd -ImageVersion $imageVersion -UpdatedUtc $nowUtc)
+        if ($imageBuildUtc -ne [datetime]::MinValue) {
+            $ymd = $imageBuildUtc.ToUniversalTime().ToString('yyyy-MM-dd')
+        } elseif (Get-Command -Name Get-LWCanonicalImageBuildDateYmd -ErrorAction SilentlyContinue) {
+            $ymd = [string](Get-LWCanonicalImageBuildDateYmd -ImageVersion $imageVersion)
         }
         $curObj = [ordered]@{
             imageVersion   = $imageVersion
@@ -725,6 +815,7 @@ try {
             windowsEdition = $winEdition
             arch           = $wfUpper
             updatedUtc     = $nowUtc
+            producedUtc    = $nowUtc
         }
         $utf8 = [System.Text.UTF8Encoding]::new($false)
         [System.IO.File]::WriteAllText($currentMarker, ($curObj | ConvertTo-Json -Depth 6), $utf8)

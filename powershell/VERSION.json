@@ -1,8 +1,8 @@
 {
     "_comment": "Product/payload version (version and payloadVersion) is independent of launcherVersion. npm start destage staging product version (chips, image dates, changelog, arch enablement) always comes from this file. Changelog entries are only for official RELEASE/MAJOR cuts pushed to the public main release feed (not per-DEV destage bumps). Packaged Dev and production changelog/update feeds use public GitHub latest.json (main) or latest-dev.json (packaged Dev). The ISO share and Drive VERSION.json must not host launcher exe, payload zip, or live version overlay.",
-    "version": "7.0.10",
-    "payloadVersion": "7.0.10",
-    "launcherVersion": "7.0.4",
+    "version": "7.1.0",
+    "payloadVersion": "7.1.0",
+    "launcherVersion": "7.1.0",
     "launcherExeName": "LoneWolf-Launcher.exe",
     "dev": {
         "_comment": "npm start destage always versions from this checkout VERSION.json (local ISO, HQ UNC, or Drive HTTPS Image Ready). Packaged Dev uses the public dev branch / latest-dev.json. Packaged production uses main / latest.json. Google Drive media is HTTPS-only (no Drive for Desktop). A Drive folder URL is never ShareRoot. Do not publish exe/zip to Drive. Do not overlay Drive HTTPS VERSION.json on destage.",
@@ -25,6 +25,19 @@
         }
     },
     "changelog": [
+        {
+            "version": "7.1.0",
+            "date": "2026-12-07",
+            "changes": [
+                "Official release 7.1.0. Launcher, product, and payload are 7.1.0.",
+                "Changed",
+                "Windows Update: a reoffered update is skipped only when that update is already installed. Cumulative updates already in the Windows image stay hidden. First boot renames the built-in administrator before the update scan.",
+                "Hardware check failed: Restart seals and opens Windows setup. Restart to UEFI seals, then opens firmware setup.",
+                "Updates splash: the update list stays visible after reboot and while Windows settles. Download progress updates in place. Verifying does not mark unfinished updates completed.",
+                "Image Ready: the stick records the Windows image date, cumulative update, and OS build. Quick Update replaces install images when Google Drive Image Ready is newer.",
+                "Launcher: winter theme."
+            ]
+        },
         {
             "version": "7.0.10",
             "date": "2026-11-04",

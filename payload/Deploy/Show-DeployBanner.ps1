@@ -461,11 +461,17 @@ Write-Host ''
 $verParts = @()
 if ($build.Launcher) { $verParts += ('launcher ' + $build.Launcher) }
 if ($build.Script)   { $verParts += ('scripts '  + $build.Script) }
-$imgParts = @()
-if ($build.WindowsEdition) { $imgParts += [string]$build.WindowsEdition }
-if ($build.ImageBuildDate) { $imgParts += [string]$build.ImageBuildDate }
-elseif ($build.ImageVersion) { $imgParts += [string]$build.ImageVersion }
-if ($imgParts.Count -gt 0) { $verParts += ('windows ' + ($imgParts -join ' | ')) }
+$imgBadge = ''
+if (Get-Command Format-FbWindowsImageBadge -ErrorAction SilentlyContinue) {
+    $imgBadge = [string](Format-FbWindowsImageBadge -Identity $build)
+}
+if (-not $imgBadge) {
+    $imgParts = @()
+    if ($build.WindowsEdition) { $imgParts += [string]$build.WindowsEdition }
+    if ($build.ImageBuildDate) { $imgParts += [string]$build.ImageBuildDate }
+    if ($imgParts.Count -gt 0) { $imgBadge = ($imgParts -join ' | ') }
+}
+if ($imgBadge) { $verParts += ('windows ' + $imgBadge) }
 if ($verParts.Count -gt 0) {
     if ($isDestage) {
         $shareParts = @()

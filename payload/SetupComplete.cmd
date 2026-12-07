@@ -2166,7 +2166,8 @@ exit /b 0
 set "FB_AUDIT_USER=Project Lonewolf"
 set "FB_PS_RENAME=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%FB_PS_RENAME%" (
-    "%FB_PS_RENAME%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "if (-not (Get-LocalUser -Name 'Project Lonewolf' -ErrorAction SilentlyContinue)) { Rename-LocalUser -Name 'Administrator' -NewName 'Project Lonewolf' }" >> "%FB_LOG%" 2>&1
+    "%FB_PS_RENAME%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Import-Module Microsoft.PowerShell.LocalAccounts -ErrorAction Stop; $want = 'Project Lonewolf'; $acct = @(Get-LocalUser -ErrorAction Stop) | Where-Object { $_.SID -and $_.SID.Value -like '*-500' } | Select-Object -First 1; if (-not $acct) { exit 2 }; if ($acct.Name -ne $want) { Rename-LocalUser -Name $acct.Name -NewName $want -ErrorAction Stop }; exit 0" >> "%FB_LOG%" 2>&1
+    echo [%DATE% %TIME%]   Rename built-in admin RID 500 to Project Lonewolf exit=!ERRORLEVEL! >> "%FB_LOG%"
 )
 net user "Project Lonewolf" "" /active:yes /passwordchg:no /logonpasswordchg:no >> "%FB_LOG%" 2>&1 <nul
 set "AUTOLOGIN_EC=!ERRORLEVEL!"

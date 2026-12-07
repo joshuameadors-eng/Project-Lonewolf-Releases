@@ -220,7 +220,10 @@ function Get-FbWuFeatureReleaseFromText {
 }
 
 function Resolve-FbWuCurrentFeatureRelease {
-    param($Os = $null)
+    param(
+        $Os = $null,
+        [string]$ImageVersion = ''
+    )
     if ($null -eq $Os) { $Os = Get-FbOsReleaseIdentity }
     $display = ''
     $build = 0
@@ -228,10 +231,94 @@ function Resolve-FbWuCurrentFeatureRelease {
     try { $build = [int]$Os.CurrentBuild } catch { $build = 0 }
     $cur = Get-FbWuFeatureReleaseFromText -Text $display
     if ($cur) { return $cur }
+    if (-not [string]::IsNullOrWhiteSpace($ImageVersion)) {
+        $cur = Get-FbWuFeatureReleaseFromText -Text $ImageVersion
+        if ($cur) { return $cur }
+    }
     if ($build -eq 26200) { return '25H2' }
     if ($display -match '(?i)24\s*H\s*2' -or ($build -eq 26100 -and $display -notmatch '(?i)25\s*H\s*2')) { return '24H2' }
-    if ($build -ge 26100) { return '25H2' }
     return ''
+}
+
+function Get-FbWuNormalizedKbNumber {
+    param([string]$Kb)
+    if ([string]::IsNullOrWhiteSpace($Kb)) { return '' }
+    $s = [string]$Kb
+    if ($s -match '(?i)KB(\d+)') { return [string]$Matches[1] }
+    if ($s -match '^\d+$') { return $s }
+    return ''
+}
+
+function Get-FbWuUbrFromOsBuildStamp {
+    param([string]$OsBuildStamp)
+    if ([string]::IsNullOrWhiteSpace($OsBuildStamp)) { return 0 }
+    if ([string]$OsBuildStamp -match '\.(\d+)\s*$') {
+        try { return [int]$Matches[1] } catch { return 0 }
+    }
+    return 0
+}
+
+function Test-FbWuKbMatchesImageLcuStamp {
+    param(
+        [string[]]$KbList,
+        [string]$StampedInstallLcuKb
+    )
+    $stampNum = Get-FbWuNormalizedKbNumber -Kb $StampedInstallLcuKb
+    if ([string]::IsNullOrWhiteSpace($stampNum)) { return $false }
+    foreach ($kb in @($KbList)) {
+        $n = Get-FbWuNormalizedKbNumber -Kb ([string]$kb)
+        if ($n -and ($n -eq $stampNum)) { return $true }
+    }
+    return $false
+}
+
+function Test-FbWuShouldHideImageBaselineQualityUpdate {
+    <#
+        Hide cumulative/quality offers already satisfied by the Keyes-serviced
+        image (stamped installLcuKb / osBuild). Drivers, Defender definitions,
+        and .NET packages stay unless they are the stamped LCU KB.
+    #>
+    param(
+        [string]$Title,
+        [string[]]$KbList = @(),
+        [int]$RawType = 0,
+        [string[]]$Categories = @(),
+        [string]$StampedInstallLcuKb = '',
+        [string]$StampedOsBuild = '',
+        [int]$LiveUbr = 0,
+        [int]$OsCurrentBuild = 0
+    )
+    if (Test-FbWuKbMatchesImageLcuStamp -KbList $KbList -StampedInstallLcuKb $StampedInstallLcuKb) {
+        return $true
+    }
+    $t = [string]$Title
+    if ([string]::IsNullOrWhiteSpace($t)) { return $false }
+
+    $catBlob = ''
+    try { $catBlob = (@($Categories) -join '|') } catch {}
+    $isDriver = ($RawType -eq 2) -or [bool]($catBlob -match '(?i)\bDriver\b')
+    if ($isDriver) { return $false }
+
+    $looksDefenderOnly = [bool]($t -match '(?i)Malicious\s+Software|Definition\s+Update|Security\s+Intelligence')
+    $looksDotNetOnly = [bool]($t -match '(?i)\.NET\s+Framework')
+    $looksServicingQuality = [bool]($t -match '(?i)Cumulative|Monthly|Quality|Servicing\s+Stack|Monthly\s+Rollup|\bLCU\b|\bSSU\b|\(\d+\.\d+\)')
+    if (($looksDefenderOnly -or $looksDotNetOnly) -and -not $looksServicingQuality) { return $false }
+    if (-not $looksServicingQuality) { return $false }
+
+    $titleMajor = 0
+    $titleUbr = 0
+    if ($t -match '\((\d+)\.(\d+)\)') {
+        try { $titleMajor = [int]$Matches[1] } catch { $titleMajor = 0 }
+        try { $titleUbr = [int]$Matches[2] } catch { $titleUbr = 0 }
+    }
+    if ($titleUbr -le 0) { return $false }
+
+    $effUbr = [int]$LiveUbr
+    if ($effUbr -le 0) { $effUbr = Get-FbWuUbrFromOsBuildStamp -OsBuildStamp $StampedOsBuild }
+    if ($effUbr -le 0) { return $false }
+
+    if ($OsCurrentBuild -gt 0 -and $titleMajor -gt 0 -and ($titleMajor -ne $OsCurrentBuild)) { return $false }
+    return ($titleUbr -le $effUbr)
 }
 
 function Get-FbOsReleaseIdentity {
@@ -285,7 +372,8 @@ function Test-FbWuIsRedundantFeatureUpgrade {
         [string]$Title,
         [string[]]$Categories = @(),
         [string]$KB = '',
-        $Os = $null
+        $Os = $null,
+        [string]$ImageVersion = ''
     )
     if ([string]::IsNullOrWhiteSpace($Title) -and [string]::IsNullOrWhiteSpace($KB)) { return $false }
     if (Test-FbWuTitleLooksLikeQualityPatch -Title $Title) { return $false }
@@ -298,19 +386,17 @@ function Test-FbWuIsRedundantFeatureUpgrade {
     $isFeatureUpdate = [bool]($Title -match '(?i)feature\s+update(\s+to)?\s+windows')
     $isUpgradeCategory = [bool]($catBlob -match '(?i)Upgrades')
     $isWin11VersionOffer = [bool]($Title -match '(?i)(?:windows|win)\s*11,?\s*version\s*\d{2}\s*H')
-    $kbIs25H2Enablement = [bool]($KB -match '(?i)KB5054156')
-    if (-not ($isEnablement -or $isFeatureUpdate -or $isUpgradeCategory -or $isWin11VersionOffer -or $kbIs25H2Enablement)) {
+    if (-not ($isEnablement -or $isFeatureUpdate -or $isUpgradeCategory -or $isWin11VersionOffer)) {
         return $false
     }
 
-    $current = Resolve-FbWuCurrentFeatureRelease -Os $Os
+    $current = Resolve-FbWuCurrentFeatureRelease -Os $Os -ImageVersion $ImageVersion
     $offered = Get-FbWuFeatureReleaseFromText -Text $Title
-    if (-not $offered -and $kbIs25H2Enablement) { $offered = '25H2' }
 
     if (-not $offered) {
         # Named upgrade/enablement with no parseable version — block only when
-        # the title/KB already identified it as a feature path (not bare Upgrades).
-        if ($isEnablement -or $isFeatureUpdate -or $isWin11VersionOffer -or $kbIs25H2Enablement) {
+        # the title already identified it as a feature path (not bare Upgrades).
+        if ($isEnablement -or $isFeatureUpdate -or $isWin11VersionOffer) {
             return (-not [string]::IsNullOrWhiteSpace($current))
         }
         return $false
@@ -458,14 +544,15 @@ function Test-FbIsRedundant25H2FeatureUpdate {
         [string]$Title = '',
         [string]$KB = '',
         [object]$KBArticleIDs = $null,
-        $Os = $null
+        $Os = $null,
+        [string]$ImageVersion = ''
     )
     $t = [string]$Title
     $kbBlob = ([string]$KB)
     foreach ($k in @($KBArticleIDs)) {
         if ($k) { $kbBlob = ($kbBlob + '|' + [string]$k) }
     }
-    return (Test-FbWuIsRedundantFeatureUpgrade -Title $t -KB $kbBlob -Categories @() -Os $Os)
+    return (Test-FbWuIsRedundantFeatureUpgrade -Title $t -KB $kbBlob -Categories @() -Os $Os -ImageVersion $ImageVersion)
 }
 
 function Invoke-FbWuScan {
@@ -497,14 +584,31 @@ function Invoke-FbWuScan {
         [int]$TimeoutSeconds = 1800
     )
 
+    $osRelease = Get-FbOsReleaseIdentity
     $osId = Get-FbOsVersionIdentity
-    $currentFeature = Resolve-FbWuCurrentFeatureRelease -Os (Get-FbOsReleaseIdentity)
+    $imageVersion = ''
+    $stampedInstallLcuKb = ''
+    $stampedOsBuild = ''
+    $bid = $null
     try {
-        Write-FbLog ("OS identity for WU scan: CurrentBuild={0} DisplayVersion={1} CurrentFeature={2} Already25H2={3}" -f $osId.CurrentBuild, $osId.DisplayVersion, $currentFeature, $osId.Already25H2) 'INFO'
+        $biPath = Join-Path $PSScriptRoot 'FirstBaseBuildIdentity.ps1'
+        if (Test-Path -LiteralPath $biPath) {
+            . $biPath
+            $bid = Get-FbBuildIdentityForScript -ScriptRoot $PSScriptRoot -Layout Payload
+            try { $imageVersion = [string]$bid.ImageVersion } catch {}
+            try { $stampedInstallLcuKb = [string]$bid.InstallLcuKb } catch {}
+            try { $stampedOsBuild = [string]$bid.OsBuild } catch {}
+        }
+    } catch {}
+    $currentFeature = Resolve-FbWuCurrentFeatureRelease -Os $osRelease -ImageVersion $imageVersion
+    $liveUbr = 0
+    try { $liveUbr = [int]$osRelease.UBR } catch { $liveUbr = 0 }
+    try {
+        Write-FbLog ("OS identity for WU scan: CurrentBuild={0} UBR={1} DisplayVersion={2} CurrentFeature={3} ImageVersion={4} StampKb={5} StampBuild={6}" -f $osRelease.CurrentBuild, $liveUbr, $osId.DisplayVersion, $currentFeature, $imageVersion, $stampedInstallLcuKb, $stampedOsBuild) 'INFO'
     } catch {}
 
     $job = Start-Job -ScriptBlock {
-        param($muServiceId, $osBuild, $osDisplayVersion, $currentFeature)
+        param($muServiceId, $osBuild, $osDisplayVersion, $currentFeature, $imageVersionText, $liveUbr, $stampedOsBuild, $stampedInstallLcuKb)
         $ErrorActionPreference = 'Stop'
 
         $svcManager = New-Object -ComObject Microsoft.Update.ServiceManager
@@ -546,12 +650,26 @@ function Invoke-FbWuScan {
         $cur = [string]$currentFeature
         if (-not $cur) {
             $cur = & $releaseFrom $osDisplayVersion
-            if (-not $cur -and $osBuild -ge 26100) { $cur = '25H2' }
+            if (-not $cur) { $cur = & $releaseFrom $imageVersionText }
         }
         $curRank = & $rankOf $cur
 
+        $normKb = {
+            param([string]$kb)
+            if ([string]::IsNullOrWhiteSpace($kb)) { return '' }
+            if ($kb -match '(?i)KB(\d+)') { return [string]$Matches[1] }
+            if ($kb -match '^\d+$') { return $kb }
+            return ''
+        }
+        $stampKbNum = & $normKb $stampedInstallLcuKb
+        $effUbr = [int]$liveUbr
+        if ($effUbr -le 0 -and $stampedOsBuild -match '\.(\d+)\s*$') {
+            try { $effUbr = [int]$Matches[1] } catch { $effUbr = 0 }
+        }
+
         $updates = @()
         $hidden25H2 = @()
+        $hiddenBaseline = @()
         for ($i = 0; $i -lt $result.Updates.Count; $i++) {
             $u = $result.Updates.Item($i)
 
@@ -579,9 +697,65 @@ function Invoke-FbWuScan {
             try { $isMandatory = [bool]$u.IsMandatory } catch {}
 
             $title = [string]$u.Title
+            $driverHw = ''
+            $driverDateText = ''
+            try { $driverHw = [string]$u.DriverHardwareID } catch { $driverHw = '' }
+            try {
+                $rawDriverDate = $u.DriverVerDate
+                if ($rawDriverDate) { $driverDateText = ([datetime]$rawDriverDate).ToString('o') }
+            } catch { $driverDateText = '' }
             $catBlob = (($catNames -join '|') + '|' + $title)
             $kb0 = if ($kbList.Count -gt 0) { [string]$kbList[0] } else { '' }
             $kbBlob = ($kbList -join '|')
+
+            $hideBaseline = $false
+            if ($stampKbNum) {
+                foreach ($kbItem in @($kbList)) {
+                    $kn = & $normKb ([string]$kbItem)
+                    if ($kn -and ($kn -eq $stampKbNum)) { $hideBaseline = $true; break }
+                }
+            }
+            if (-not $hideBaseline) {
+                $isDriver = ($rawType -eq 2) -or [bool](($catNames -join '|') -match '(?i)\bDriver\b')
+                if (-not $isDriver) {
+                    $looksDefenderOnly = [bool]($title -match '(?i)Malicious\s+Software|Definition\s+Update|Security\s+Intelligence')
+                    $looksDotNetOnly = [bool]($title -match '(?i)\.NET\s+Framework')
+                    $looksServicingQuality = [bool]($title -match '(?i)Cumulative|Monthly|Quality|Servicing\s+Stack|Monthly\s+Rollup|\bLCU\b|\bSSU\b|\(\d+\.\d+\)')
+                    if (($looksDefenderOnly -or $looksDotNetOnly) -and -not $looksServicingQuality) {
+                        # keep drivers/defender/dotnet off baseline build compare
+                    } elseif ($looksServicingQuality) {
+                        $titleMajor = 0
+                        $titleUbr = 0
+                        if ($title -match '\((\d+)\.(\d+)\)') {
+                            try { $titleMajor = [int]$Matches[1] } catch { $titleMajor = 0 }
+                            try { $titleUbr = [int]$Matches[2] } catch { $titleUbr = 0 }
+                        }
+                        if ($titleUbr -gt 0 -and $effUbr -gt 0) {
+                            if ($osBuild -le 0 -or $titleMajor -le 0 -or ($titleMajor -eq $osBuild)) {
+                                if ($titleUbr -le $effUbr) { $hideBaseline = $true }
+                            }
+                        }
+                    }
+                }
+            }
+            if ($hideBaseline) {
+                $uidBl = ''
+                try { $uidBl = [string]$u.Identity.UpdateID } catch {}
+                $hidBlOk = $false
+                try { $u.IsHidden = $true; $hidBlOk = $true } catch {}
+                $hiddenBaseline += [pscustomobject]@{
+                    Title          = $title
+                    UpdateId       = $uidBl
+                    KB             = $kb0
+                    HideOk         = $hidBlOk
+                    CurrentBuild   = $osBuild
+                    DisplayVersion = $osDisplayVersion
+                    EffectiveUbr   = $effUbr
+                    StampBuild     = $stampedOsBuild
+                    StampKb        = $stampedInstallLcuKb
+                }
+                if ($hidBlOk) { continue }
+            }
 
             # Imaging-pass only: hide same-version and N+1 feature/enablement
             # (e.g. 26H2 while on 25H2). Quality/LCU never match.
@@ -593,12 +767,10 @@ function Invoke-FbWuScan {
                 $isFeatureUpdate = [bool]($title -match '(?i)feature\s+update(\s+to)?\s+windows')
                 $isUpgradeCategory = [bool](($catNames -join '|') -match '(?i)Upgrades')
                 $isWin11VersionOffer = [bool]($title -match '(?i)(?:windows|win)\s*11,?\s*version\s*\d{2}\s*H')
-                $kbEnablement = [bool]($kbBlob -match '5054156' -or $title -match '(?i)KB5054156')
-                if ($isEnablement -or $isFeatureUpdate -or $isUpgradeCategory -or $isWin11VersionOffer -or $kbEnablement) {
+                if ($isEnablement -or $isFeatureUpdate -or $isUpgradeCategory -or $isWin11VersionOffer) {
                     $offered = & $releaseFrom $title
-                    if (-not $offered -and $kbEnablement) { $offered = '25H2' }
                     if (-not $offered) {
-                        if ($isEnablement -or $isFeatureUpdate -or $isWin11VersionOffer -or $kbEnablement) {
+                        if ($isEnablement -or $isFeatureUpdate -or $isWin11VersionOffer) {
                             $isRedundantFeature = $true
                         }
                     } else {
@@ -653,15 +825,27 @@ function Invoke-FbWuScan {
                 EulaAccepted = [bool]$u.EulaAccepted
                 IsDownloaded = [bool]$u.IsDownloaded
                 Bucket       = $bucket
+                DriverHardwareId = $driverHw
+                DriverVerDate    = $driverDateText
                 Identity     = [pscustomobject]@{ UpdateID = [string]$u.Identity.UpdateID }
             }
         }
 
         return [pscustomobject]@{
-            Updates    = @($updates)
-            Hidden25H2 = @($hidden25H2)
+            Updates        = @($updates)
+            Hidden25H2     = @($hidden25H2)
+            HiddenBaseline = @($hiddenBaseline)
         }
-    } -ArgumentList $script:FbWuMicrosoftUpdateServiceId, [int]$osId.CurrentBuild, [string]$osId.DisplayVersion, [string]$currentFeature
+    } -ArgumentList @(
+        $script:FbWuMicrosoftUpdateServiceId,
+        [int]$osRelease.CurrentBuild,
+        [string]$osId.DisplayVersion,
+        [string]$currentFeature,
+        [string]$imageVersion,
+        [int]$liveUbr,
+        [string]$stampedOsBuild,
+        [string]$stampedInstallLcuKb
+    )
 
     if (-not (Wait-Job -Job $job -Timeout $TimeoutSeconds)) {
         Stop-Job -Job $job -ErrorAction SilentlyContinue | Out-Null
@@ -680,6 +864,12 @@ function Invoke-FbWuScan {
         } elseif ($payload.PSObject -and ($payload.PSObject.Properties.Name -contains 'Updates')) {
             $rows = @($payload.Updates)
             try { $hiddenRows = @($payload.Hidden25H2) } catch { $hiddenRows = @() }
+            try {
+                foreach ($hb in @($payload.HiddenBaseline)) {
+                    if (-not $hb) { continue }
+                    Write-FbLog ("Scan-time hide image baseline: Title='{0}' KB={1} Id={2} HideOk={3} (build={4} effUbr={5} stampBuild={6} stampKb={7})" -f $hb.Title, $hb.KB, $hb.UpdateId, $hb.HideOk, $hb.CurrentBuild, $hb.EffectiveUbr, $hb.StampBuild, $hb.StampKb) 'WARN'
+                }
+            } catch {}
         } else {
             $rows = @($payload)
         }

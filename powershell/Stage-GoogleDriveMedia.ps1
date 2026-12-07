@@ -37,7 +37,11 @@ param(
     [string] $MediaSource = 'googleDrive',
     [switch] $Force,
     # Forwarded to Stage-PreSplitImage (avoid %TEMP% when UI export work root is set).
-    [string] $ScratchRoot = ''
+    [string] $ScratchRoot = '',
+    # Parent of AMD64\ / ARM64\ (Drive WinPE-OCs cache). Wins over HQ / ADK.
+    [string] $WpeOcRoot = '',
+    # Retail line slug (25h2, 24h2, win12). Forwarded so the set folder is not always 25h2.
+    [string] $ReleaseSlug = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,6 +56,83 @@ if (Test-Path -LiteralPath $splitLib) { . $splitLib }
 function Emit-StageDrive {
     param([hashtable]$Data)
     [Console]::Out.WriteLine(($Data | ConvertTo-Json -Compress -Depth 4))
+}
+
+function ConvertTo-LwNativeArgument {
+    param([AllowEmptyString()][string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    # Windows PowerShell 5.1 drops quotes when calling native exe. Embed them so
+    # paths like "C:\...\Project Keyes\export\25h2" stay one argument.
+    if ($Value -match '[\s"]') {
+        return '"' + ($Value.Replace('"', '\"')) + '"'
+    }
+    return $Value
+}
+
+function Invoke-LwNestedPowerShellFile {
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [string[]]$Arguments
+    )
+    $cmd = New-Object System.Collections.Generic.List[string]
+    foreach ($a in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath)) {
+        [void]$cmd.Add((ConvertTo-LwNativeArgument $a))
+    }
+    foreach ($a in @($Arguments)) {
+        if ($null -eq $a) { continue }
+        [void]$cmd.Add((ConvertTo-LwNativeArgument ([string]$a)))
+    }
+    # Windows PowerShell 5.1 drops LASTEXITCODE after a native command is piped.
+    # Start the child and return Process.ExitCode. Stream lines as they arrive.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $psi.Arguments = ($cmd -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    # PowerShell scriptblocks on OutputDataReceived run off-runspace and can
+    # tear down the host. Pump each stream from its own runspace instead.
+    $null = $proc.Start()
+    $pump = {
+        param($reader, [bool] $IsError)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if ($IsError) { [Console]::Error.WriteLine($line) }
+                else { [Console]::Out.WriteLine($line) }
+            }
+        } catch { }
+    }
+    $rsOut = [runspacefactory]::CreateRunspace()
+    $rsErr = [runspacefactory]::CreateRunspace()
+    $rsOut.Open()
+    $rsErr.Open()
+    $psOut = [powershell]::Create()
+    $psErr = [powershell]::Create()
+    $psOut.Runspace = $rsOut
+    $psErr.Runspace = $rsErr
+    [void]$psOut.AddScript($pump).AddArgument($proc.StandardOutput).AddArgument($false)
+    [void]$psErr.AddScript($pump).AddArgument($proc.StandardError).AddArgument($true)
+    $hOut = $psOut.BeginInvoke()
+    $hErr = $psErr.BeginInvoke()
+    try {
+        $null = $proc.WaitForExit()
+        try { $psOut.EndInvoke($hOut) } catch { }
+        try { $psErr.EndInvoke($hErr) } catch { }
+        $code = $proc.ExitCode
+    } finally {
+        $psOut.Dispose()
+        $psErr.Dispose()
+        $rsOut.Dispose()
+        $rsErr.Dispose()
+        $proc.Dispose()
+    }
+    if ($null -eq $code) { return 1 }
+    return [int]$code
 }
 
 $ms = if ([string]::IsNullOrWhiteSpace($MediaSource)) { 'googleDrive' } else { $MediaSource }
@@ -173,11 +254,12 @@ if ($useSourceDir) { $preArgs += '-SourceDir', $isoItem.FullName }
 elseif ($IsoPath) { $preArgs += '-IsoPath', $IsoPath }
 if ($Force) { $preArgs += '-Force' }
 if (-not [string]::IsNullOrWhiteSpace($ScratchRoot)) { $preArgs += '-ScratchRoot', $ScratchRoot }
+if (-not [string]::IsNullOrWhiteSpace($ReleaseSlug)) { $preArgs += '-ReleaseSlug', $ReleaseSlug }
 
-& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $stagePs @preArgs
-if ($LASTEXITCODE -ne 0) {
-    Emit-StageDrive @{ event = 'error'; disk = -1; message = "Pre-split staging failed (exit $LASTEXITCODE)" }
-    exit $LASTEXITCODE
+$preExit = Invoke-LwNestedPowerShellFile -ScriptPath $stagePs -Arguments $preArgs
+if ($preExit -ne 0) {
+    Emit-StageDrive @{ event = 'error'; disk = -1; message = "Pre-split staging failed (exit $preExit)" }
+    exit $preExit
 }
 
 # Resolve the set Stage-PreSplitImage actually wrote (current.json / candidates).
@@ -241,9 +323,12 @@ $bootArgs = @(
     '-MediaSource', $ms,
     '-ExportStagedBootWimSetDir', $preSplitSetDir
 )
-# Local UUP ShareRoot has no WinPE-OCs; prefer HQ (or layout-resolved) OC root.
+# Local UUP ShareRoot has no WinPE-OCs. Explicit Drive cache wins; else HQ / layout.
 $wpeOcForExport = ''
-if ($destageLayout -and $destageLayout.PSObject.Properties['WpeOcRoot'] -and $destageLayout.WpeOcRoot) {
+if (-not [string]::IsNullOrWhiteSpace($WpeOcRoot)) {
+    $wpeOcForExport = $WpeOcRoot
+}
+if ([string]::IsNullOrWhiteSpace($wpeOcForExport) -and $destageLayout -and $destageLayout.PSObject.Properties['WpeOcRoot'] -and $destageLayout.WpeOcRoot) {
     $wpeOcForExport = [string]$destageLayout.WpeOcRoot
 }
 if ([string]::IsNullOrWhiteSpace($wpeOcForExport) -and (Get-Command -Name Resolve-LwWpeOcRoot -ErrorAction SilentlyContinue)) {
@@ -264,10 +349,10 @@ if ($useSourceDir) { $bootArgs += '-StagingIsoPath', $isoItem.FullName }
 elseif ($IsoPath) { $bootArgs += '-StagingIsoPath', $IsoPath }
 else { $bootArgs += '-StagingIsoPath', $isoItem.FullName }
 
-& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $buildPs @bootArgs
-if ($LASTEXITCODE -ne 0) {
-    Emit-StageDrive @{ event = 'error'; disk = -1; message = "boot.wim export failed (exit $LASTEXITCODE)" }
-    exit $LASTEXITCODE
+$bootExit = Invoke-LwNestedPowerShellFile -ScriptPath $buildPs -Arguments $bootArgs
+if ($bootExit -ne 0) {
+    Emit-StageDrive @{ event = 'error'; disk = -1; message = "boot.wim export failed (exit $bootExit)" }
+    exit $bootExit
 }
 
 $bootWimOut = Join-Path $preSplitSetDir 'sources\boot.wim'

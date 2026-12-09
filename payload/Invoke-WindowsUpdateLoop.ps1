@@ -2897,6 +2897,9 @@ try {
     $buildMarkerLines += '7.0.20: Hardware-fail Restart was shutdown /r, so Audit autologon returned to the service account. Restart now requests seal and sysprep /oobe /reboot. Restart to BIOS sets the firmware-setup bit and does not fall back to a normal reboot. Loop 1.0.59->1.0.60. Show-UpdateProgress 3.0.37->3.0.38.'
     $buildMarkerLines += '7.0.21: Splash wait cards no longer replay their entrance when the timer ticks. Update rows stay listed after the first reboot and during verify. Settle does not show Restarting. A failed hardware check uses its own Restart and Restart to UEFI card. Loop 1.0.60->1.0.61. Show-UpdateProgress 3.0.38->3.0.39.'
     $buildMarkerLines += '7.0.22: Update cards keep their place while a download amount changes. A later boot does not paint every row Completed. Restart to UEFI seals, then opens firmware setup. Loop 1.0.61->1.0.62. Show-UpdateProgress 3.0.39->3.0.40.'
+    $buildMarkerLines += '7.1.1: The default scan does not list sound, trackpad, and other device drivers, so the hardware check failed and Windows Update stayed empty. The pass now also searches the Windows Update driver catalog. The firmware product key is installed and activated before seal. Loop 1.0.62->1.0.63. WuEngine 1.0.11->1.0.12.'
+    $buildMarkerLines += '7.1.2: Driver-catalog merge threw Argument types do not match, so every scan failed and the splash had no update cards. Process each COM update in place. REBOOTS stays on the previous count until that restart actually boots. Loop 1.0.63->1.0.64. WuEngine 1.0.12->1.0.13. Show-UpdateProgress 3.0.40->3.0.41.'
+    $buildMarkerLines += '7.1.3: Dumps 4FVGN94-1251 / PF5L05RV-1253. PnP driver cache threw on an unset script variable and aborted installs (installed=0). Restart to UEFI raced sysprep /reboot into OOBE; seal now uses /oobe without /reboot, cancels pending reboot, arms OsIndications, then /r /fw. Loop 1.0.64->1.0.65.'
     [System.IO.File]::WriteAllLines($buildMarkerPath, $buildMarkerLines, [System.Text.Encoding]::UTF8)
     Write-FbLog ("Build marker written: {0} (LoopVersion={1})" -f $buildMarkerPath, $loopVer) 'INFO'
 } catch {
@@ -2917,6 +2920,10 @@ function Save-State {
         [int]$BootCount = -1,
         [string[]]$ForceHiddenKeys = @(),
         [int]$RebootIterations = -1,
+        # Omitted means preserve. Set when a reboot is issued, to the OS boot
+        # id of the boot that asked for the restart. The splash shows
+        # RebootIterations only after LastBootUpTime changes.
+        [string]$RebootCountBootId,
         [int]$SysprepRetryCount = 0,
         # Sentinel: -1 means "preserve whatever value is currently on
         # disk". Added in 2026.05.11.1145 so the dozen+ Save-State
@@ -3151,6 +3158,7 @@ function Save-State {
         # Distinct from BootCount: BootCount = process-starts seen
         # (cosmetic), RebootIterations = reboots we caused (governance).
         RebootIterations  = 0
+        RebootCountBootId = ''
         # Number of times Invoke-SysprepToOobe has launched (or attempted
         # to launch) sysprep within this update cycle. When a sysprep
         # invocation fails, Invoke-SysprepToOobe falls through to the
@@ -3299,6 +3307,18 @@ function Save-State {
                 $existingRi = Get-Content -Path $StateFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
                 if ($existingRi -and $existingRi.PSObject.Properties.Name -contains 'RebootIterations') {
                     try { $state.RebootIterations = [int]$existingRi.RebootIterations } catch { $state.RebootIterations = 0 }
+                }
+            }
+        } catch {}
+    }
+    if ($PSBoundParameters.ContainsKey('RebootCountBootId')) {
+        $state.RebootCountBootId = [string]$RebootCountBootId
+    } else {
+        try {
+            if (Test-Path $StateFile) {
+                $existingBootId = Get-Content -Path $StateFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
+                if ($existingBootId -and $existingBootId.PSObject.Properties.Name -contains 'RebootCountBootId') {
+                    $state.RebootCountBootId = [string]$existingBootId.RebootCountBootId
                 }
             }
         } catch {}
@@ -5880,6 +5900,13 @@ function Invoke-FbReboot {
         try { if ($riDisk.ForceHiddenKeys) { $persistHidden = @($riDisk.ForceHiddenKeys) } } catch {}
         $persistSysprep = 0
         try { $persistSysprep = [int]$riDisk.SysprepRetryCount } catch { $persistSysprep = 0 }
+        $rebootBootId = ''
+        try {
+            $osBoot = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+            $bootStamp = $osBoot.LastBootUpTime
+            if ($bootStamp -isnot [datetime]) { $bootStamp = [datetime]$bootStamp }
+            $rebootBootId = $bootStamp.ToUniversalTime().ToString('o')
+        } catch { $rebootBootId = '' }
         Save-State -EmptySweepCount ([int]$riDisk.EmptySweepCount) `
             -LastPass ([string]$riDisk.LastPass) `
             -StartTime ([string]$riDisk.StartTime) `
@@ -5890,6 +5917,7 @@ function Invoke-FbReboot {
             -BootCount $persistBc `
             -ForceHiddenKeys $persistHidden `
             -RebootIterations $newRi `
+            -RebootCountBootId $rebootBootId `
             -SysprepRetryCount $persistSysprep
         Write-FbLog ("Invoke-FbReboot: RebootIterations {0} -> {1} (splash REBOOTS source of truth)." -f $priorRi, $newRi) 'INFO'
     } catch {
@@ -12299,49 +12327,110 @@ function Remove-FbDeferredOobeSoundOnLogonTask {
     }
 }
 
+function Invoke-FbArmOsIndicationsFirmwareBoot {
+    # Bit 0 of OsIndications asks the next reboot to open firmware setup.
+    # Used when shutdown /r /fw is unavailable so a plain /r still enters UEFI.
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'FbLoopEfiBoot').Type) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FbLoopEfiBoot {
+    const uint SE_PRIVILEGE_ENABLED = 0x2;
+    const uint TOKEN_ADJUST_PRIVILEGES = 0x20;
+    const uint TOKEN_QUERY = 0x8;
+    [StructLayout(LayoutKind.Sequential)] struct LUID { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct LA { public LUID Luid; public uint Attr; }
+    [StructLayout(LayoutKind.Sequential)] struct TP { public uint Count; public LA Priv; }
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string sys, string name, out LUID luid);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool dis, ref TP tp, uint len, IntPtr prev, IntPtr ret);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern bool SetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern uint GetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    public static bool Arm() {
+        IntPtr tok;
+        if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out tok)) return false;
+        LUID luid;
+        if (!LookupPrivilegeValue(null, "SeSystemEnvironmentPrivilege", out luid)) return false;
+        TP tp = new TP();
+        tp.Count = 1;
+        tp.Priv.Luid = luid;
+        tp.Priv.Attr = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+        byte[] cur = new byte[8];
+        uint n = GetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+        if (n == 0) { for (int i = 0; i < 8; i++) cur[i] = 0; }
+        cur[0] = (byte)(cur[0] | 0x01);
+        return SetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+    }
+}
+'@
+        }
+        return [bool][FbLoopEfiBoot]::Arm()
+    } catch {
+        Write-FbLog ("OsIndications arm threw: {0}" -f $_.Exception.Message) 'WARN'
+        return $false
+    }
+}
+
 function Invoke-FbFirmwareRebootAfterSysprepValidation {
     <#
     .SYNOPSIS
-        2026.05.20.2218: Schedule reboot into UEFI firmware (/fw). Does NOT call Invoke-FbReboot.
-        If /fw is unsupported, log and fall back to plain /r.
+        Reboot into UEFI firmware setup after a successful sysprep validate.
+        Cancels any pending sysprep /reboot first. Arms OsIndications so a
+        plain /r still opens firmware when /fw is rejected. Do not fall back
+        to a normal reboot without that bit: after seal that lands in OOBE.
     #>
     $shutdown = Join-Path $env:SystemRoot 'System32\shutdown.exe'
     if (-not (Test-Path -LiteralPath $shutdown)) {
-        Write-FbLog "2218: shutdown.exe missing; cannot issue firmware reboot." 'ERROR'
+        Write-FbLog 'shutdown.exe missing; cannot issue firmware reboot.' 'ERROR'
         return
     }
-    # 2220: informational only - do not skip /fw from this probe (false negatives strand operators
-    # who still want firmware on hybrid/odd firmware reporting). Log for post-mortem vs exitCode.
+    try {
+        Start-Process -FilePath $shutdown -ArgumentList @('/a') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue | Out-Null
+        Write-FbLog 'Cancelled any pending sysprep reboot before firmware reboot.' 'INFO'
+    } catch {}
+
     $peFwType = $null
     try {
         $peFwType = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name 'PEFirmwareType' -ErrorAction SilentlyContinue).PEFirmwareType
     } catch {}
     if ($null -ne $peFwType) {
-        Write-FbLog ("2218: firmware context HKLM\..\Control\PEFirmwareType={0} (common mapping: 1=BIOS/MBR-era 2=UEFI, informational; /fw still attempted)." -f $peFwType) 'INFO'
-    } else {
-        Write-FbLog '2218: firmware context PEFirmwareType not readable; /fw will be attempted (UEFI vs legacy resolved by shutdown.exe exit + fallback /r).' 'INFO'
+        Write-FbLog ("Firmware context PEFirmwareType={0} (1=legacy, 2=UEFI)." -f $peFwType) 'INFO'
     }
-    $shutdownFwArgs = @('/r', '/fw', '/t', '20', '/c', 'FirstBase: reboot to UEFI firmware. After exit, next boot opens Sound settings once then shuts down.')
+
+    $armed = [bool](Invoke-FbArmOsIndicationsFirmwareBoot)
+    Write-FbLog ("OsIndications firmware bit armed={0}." -f $armed) 'INFO'
+
+    $fwOk = $false
     try {
-        Write-FbLog "2218: issuing shutdown.exe /r /fw /t 20 (post-sysprep validation; may interleave with sysprep async reboot)." 'WARN'
-        $p = Start-Process -FilePath $shutdown -ArgumentList $shutdownFwArgs -WindowStyle Hidden -PassThru -Wait -ErrorAction Stop
+        Write-FbLog 'Issuing shutdown.exe /r /fw /t 20 (post-sysprep firmware setup).' 'WARN'
+        $p = Start-Process -FilePath $shutdown -ArgumentList @('/r', '/fw', '/t', '20', '/c', 'FirstBase: reboot to UEFI firmware setup.') -WindowStyle Hidden -PassThru -Wait -ErrorAction Stop
         $exitCode = $null
         if ($null -ne $p) {
             try { $exitCode = [int]$p.ExitCode } catch { $exitCode = $null }
         }
-        Write-FbLog ("2218: shutdown.exe /r /fw completed with exitCode={0}." -f $exitCode) 'INFO'
-        if ($null -ne $exitCode -and $exitCode -ne 0) {
-            Write-FbLog ("2218: /fw returned non-zero ({0}); falling back to shutdown /r /t 20 /f." -f $exitCode) 'WARN'
-            Start-Process -FilePath $shutdown -ArgumentList @('/r', '/t', '20', '/f', '/c', 'FirstBase: firmware reboot fallback (plain reboot).') -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-        }
+        Write-FbLog ("shutdown.exe /r /fw exitCode={0}." -f $exitCode) 'INFO'
+        if ($null -eq $exitCode -or $exitCode -eq 0) { $fwOk = $true }
     } catch {
-        Write-FbLog ("2218: shutdown /r /fw threw: {0}; fallback shutdown /r /t 20 /f." -f $_.Exception.Message) 'WARN'
-        try {
-            Start-Process -FilePath $shutdown -ArgumentList @('/r', '/t', '20', '/f', '/c', 'FirstBase: firmware reboot fallback after exception.') -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-        } catch {
-            Write-FbLog ("2218: fallback shutdown /r also threw: {0}" -f $_.Exception.Message) 'ERROR'
-        }
+        Write-FbLog ("shutdown /r /fw threw: {0}" -f $_.Exception.Message) 'WARN'
     }
+
+    if ($fwOk) { return }
+
+    if ($armed) {
+        Write-FbLog '/fw did not stick. OsIndications is set; issuing shutdown /r so firmware setup still opens.' 'WARN'
+        try {
+            Start-Process -FilePath $shutdown -ArgumentList @('/r', '/t', '20', '/f', '/c', 'FirstBase: reboot with OsIndications firmware bit set.') -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+        } catch {
+            Write-FbLog ("Firmware reboot fallback /r threw: {0}" -f $_.Exception.Message) 'ERROR'
+        }
+        return
+    }
+
+    Write-FbLog 'Firmware reboot failed and OsIndications was not set. Not issuing a plain reboot (that would open Windows setup). Power off and use the firmware key at power-on.' 'ERROR'
 }
 
 function Clear-FbSoundRunOnce2216Artifacts {
@@ -12559,12 +12648,16 @@ function Invoke-SysprepToOobe {
     param(
         [string]$Reason = 'Preparing return to OOBE.',
         [switch]$NoCascadeFallback,
-        [ValidateSet('Shutdown', 'Restart')]
+        [ValidateSet('Shutdown', 'Restart', 'Firmware')]
         [string]$PowerAction = 'Restart'
     )
 
     Write-FbLog $Reason 'INFO'
-    Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Preparing Windows setup (OOBE). Do not disconnect power.'
+    if ($PowerAction -eq 'Firmware') {
+        Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Opening firmware setup.'
+    } else {
+        Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Preparing Windows setup (OOBE). Do not disconnect power.'
+    }
     Update-FbHeartbeat -Phase 'Sealing'
 
     # Bump SysprepRetryCount BEFORE attempting sysprep so a hard crash
@@ -12667,15 +12760,21 @@ function Invoke-SysprepToOobe {
     $sysprepExit = $null
     $sysprepThrew = $false
     try {
-        # 5.4.8: always /oobe /reboot into customer OOBE. Do not /shutdown
-        # (C875N44 sat powered off with no operator click). Walk-away timeout
-        # must never reach this function; a real close still reboots, not power-off.
+        # Customer OOBE uses /oobe /reboot. Hardware-fail Restart to UEFI uses
+        # /oobe /quiet only so this process can cancel any pending reboot and
+        # issue shutdown /r /fw. Do not /shutdown (walk-away power-off).
         if ($PowerAction -eq 'Shutdown') {
-            Write-FbLog '5.4.8: PowerAction=Shutdown overridden to /reboot (customer OOBE only; no unattended power-off).' 'WARN'
+            Write-FbLog 'PowerAction=Shutdown overridden to /reboot (customer OOBE only; no unattended power-off).' 'WARN'
+            $PowerAction = 'Restart'
         }
-        $sysprepPowerFlag = '/reboot'
-        Write-FbLog ("Sysprep power action={0} ({1})." -f $PowerAction, $sysprepPowerFlag) 'INFO'
-        $sysprepProc = Start-Process -FilePath $sysprepExe -ArgumentList @('/oobe', $sysprepPowerFlag, '/quiet') -NoNewWindow -PassThru -Wait -ErrorAction Stop
+        $sysprepArgs = @('/oobe', '/quiet')
+        if ($PowerAction -eq 'Firmware') {
+            Write-FbLog 'Sysprep power action=Firmware (/oobe /quiet; caller issues /r /fw after validation).' 'INFO'
+        } else {
+            $sysprepArgs = @('/oobe', '/reboot', '/quiet')
+            Write-FbLog ("Sysprep power action={0} (/reboot)." -f $PowerAction) 'INFO'
+        }
+        $sysprepProc = Start-Process -FilePath $sysprepExe -ArgumentList $sysprepArgs -NoNewWindow -PassThru -Wait -ErrorAction Stop
         if ($sysprepProc) {
             try { $sysprepExit = [int]$sysprepProc.ExitCode } catch { $sysprepExit = $null }
         }
@@ -12685,7 +12784,11 @@ function Invoke-SysprepToOobe {
     }
 
     if (-not $sysprepThrew -and $sysprepExit -eq 0) {
-        Write-FbLog 'Sysprep exit code = 0. Validation succeeded; sysprep is now staging the async generalize+reboot. Returning $true so the caller can clean up triggers and exit clean.' 'WARN'
+        if ($PowerAction -eq 'Firmware') {
+            Write-FbLog 'Sysprep exit code = 0. Validation succeeded without /reboot; caller will open firmware setup.' 'WARN'
+        } else {
+            Write-FbLog 'Sysprep exit code = 0. Validation succeeded; sysprep is now staging the async generalize+reboot. Returning $true so the caller can clean up triggers and exit clean.' 'WARN'
+        }
 
         # 5.0.42 (dump PF4VGG7V-1311): arm the final ship reaper FIRST, the
         # instant validation succeeds, BEFORE the deferred-sound arming and
@@ -14665,7 +14768,11 @@ function Invoke-FbStopForHardwareGate {
             $script:FbHardwareFailSealToUefi = $true
             try { Remove-Item -LiteralPath $uefiSeal -Force -ErrorAction SilentlyContinue } catch {}
         }
-        Write-FbLog 'Hardware fail Restart: seal was already requested. Skipping another probe pass and sealing to OOBE.' 'WARN'
+        if ($script:FbHardwareFailSealToUefi) {
+            Write-FbLog 'Hardware fail Restart to UEFI: seal was already requested. Skipping another probe pass, then seal and open firmware setup.' 'WARN'
+        } else {
+            Write-FbLog 'Hardware fail Restart: seal was already requested. Skipping another probe pass and sealing to OOBE.' 'WARN'
+        }
         return $false
     }
     Write-FbLog 'Hardware gate: running Wi-Fi, sound, and camera probes before any servicing restart. A pending Windows Update reboot does not skip the check.' 'WARN'
@@ -14685,7 +14792,7 @@ function Invoke-FbStopForHardwareGate {
     if ($awaiting) {
         $sealReq = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-now'
         if (-not (Test-Path -LiteralPath $sealReq)) {
-            Write-FbLog 'Hardware gate FAIL: waiting on the splash. Restart seals and restarts into Windows setup. Restart to BIOS opens firmware setup and does not seal.' 'WARN'
+            Write-FbLog 'Hardware gate FAIL: waiting on the splash. Restart seals into Windows setup. Restart to UEFI seals, then opens firmware setup.' 'WARN'
             try { Set-UiPhase -Phase 'HardwareFail' -Message 'Hardware check failed.' } catch {}
             while (-not (Test-Path -LiteralPath $sealReq)) {
                 try { Update-FbHeartbeat -Phase 'HardwareFail' } catch {}
@@ -14701,12 +14808,119 @@ function Invoke-FbStopForHardwareGate {
             $script:FbHardwareFailSealToUefi = $true
             try { Remove-Item -LiteralPath $uefiSeal -Force -ErrorAction SilentlyContinue } catch {}
         }
-        Write-FbLog 'Hardware fail Restart: seal requested. Continuing to sysprep /oobe /reboot (customer OOBE, not the Audit service account).' 'WARN'
-        try { Set-UiPhase -Phase 'Sealing' -Message 'Hardware failed. Sealing and restarting into Windows setup (OOBE).' } catch {}
+        if ($script:FbHardwareFailSealToUefi) {
+            Write-FbLog 'Hardware fail Restart to UEFI: seal requested. Continuing to sysprep /oobe, then firmware setup (not customer OOBE).' 'WARN'
+            try { Set-UiPhase -Phase 'Sealing' -Message 'Hardware failed. Sealing and opening firmware setup.' } catch {}
+        } else {
+            Write-FbLog 'Hardware fail Restart: seal requested. Continuing to sysprep /oobe /reboot (customer OOBE, not the Audit service account).' 'WARN'
+            try { Set-UiPhase -Phase 'Sealing' -Message 'Hardware failed. Sealing and restarting into Windows setup (OOBE).' } catch {}
+        }
         return $false
     }
     if (-not $confirmed -and -not $script:FbHardwareGateFailed) { return $true }
     return $false
+}
+
+function Invoke-FbApplyOemFirmwareActivation {
+    # A clean install keeps the generic setup key. Dell and Lenovo firmware
+    # already has the OEM key. Without installing it, Settings stays
+    # "not activated" until the activation troubleshooter runs.
+    $windowsAppId = '55c92734-d682-4d71-983e-d6ec3f16059f'
+    $isLicensed = {
+        $ok = $false
+        foreach ($p in @(Get-CimInstance -ClassName SoftwareLicensingProduct -ErrorAction Stop)) {
+            if (-not $p) { continue }
+            $aid = ''
+            $partial = ''
+            $st = -1
+            try { $aid = [string]$p.ApplicationID } catch {}
+            if ($aid -ne $windowsAppId) { continue }
+            try { $partial = [string]$p.PartialProductKey } catch {}
+            if ([string]::IsNullOrWhiteSpace($partial)) { continue }
+            try { $st = [int]$p.LicenseStatus } catch {}
+            if ($st -eq 1) { $ok = $true; break }
+        }
+        return $ok
+    }
+    try {
+        if (& $isLicensed) {
+            Write-FbLog 'Windows is already activated.' 'INFO'
+            return
+        }
+    } catch {
+        Write-FbLog ("Windows activation status could not be read: {0}" -f $_.Exception.Message) 'WARN'
+    }
+
+    $oa3 = ''
+    try {
+        $svc = Get-CimInstance -ClassName SoftwareLicensingService -ErrorAction Stop
+        try { $oa3 = [string]$svc.OA3xOriginalProductKey } catch { $oa3 = '' }
+    } catch {
+        Write-FbLog ("Firmware product key could not be read: {0}" -f $_.Exception.Message) 'WARN'
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($oa3)) {
+        Write-FbLog 'No firmware product key is present. Windows activation was left unchanged.' 'WARN'
+        return
+    }
+    if ($oa3 -notmatch '^[A-Z0-9]{5}(-[A-Z0-9]{5}){4}$') {
+        Write-FbLog 'Firmware product key was not usable. Windows activation was left unchanged.' 'WARN'
+        return
+    }
+
+    $cscript = Join-Path $env:SystemRoot 'System32\cscript.exe'
+    $slmgr = Join-Path $env:SystemRoot 'System32\slmgr.vbs'
+    if (-not (Test-Path -LiteralPath $cscript) -or -not (Test-Path -LiteralPath $slmgr)) {
+        Write-FbLog 'slmgr.vbs is not present. Windows activation was left unchanged.' 'WARN'
+        return
+    }
+
+    $invokeSlmgr = {
+        param([string[]]$SlmgrArgs, [int]$TimeoutMs)
+        $outFile = Join-Path $env:TEMP ('fb-act-' + [guid]::NewGuid().ToString('n') + '.txt')
+        $errFile = Join-Path $env:TEMP ('fb-act-' + [guid]::NewGuid().ToString('n') + '.err')
+        $exitCode = $null
+        $timedOut = $false
+        try {
+            $proc = Start-Process -FilePath $cscript -ArgumentList (@('//nologo', $slmgr) + $SlmgrArgs) -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            if (-not $proc.WaitForExit($TimeoutMs)) {
+                $timedOut = $true
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+            } else {
+                try { $exitCode = [int]$proc.ExitCode } catch { $exitCode = $null }
+            }
+        } finally {
+            Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+        }
+        return [pscustomobject]@{ ExitCode = $exitCode; TimedOut = $timedOut }
+    }
+
+    $ipk = $null
+    try { $ipk = & $invokeSlmgr @('/ipk', $oa3) 30000 } catch { $ipk = $null }
+    if (-not $ipk) {
+        Write-FbLog 'Firmware product key install did not start.' 'WARN'
+        return
+    }
+    if ($ipk.TimedOut -or $ipk.ExitCode -ne 0) {
+        Write-FbLog ("Firmware product key install did not complete (exit {0})." -f $ipk.ExitCode) 'WARN'
+        return
+    }
+    Write-FbLog 'Firmware product key installed.' 'INFO'
+
+    $ato = $null
+    try { $ato = & $invokeSlmgr @('/ato') 120000 } catch { $ato = $null }
+    $nowLicensed = $false
+    try { $nowLicensed = [bool](& $isLicensed) } catch { $nowLicensed = $false }
+    if ($nowLicensed) {
+        Write-FbLog 'Windows is activated.' 'INFO'
+        return
+    }
+    if ($ato -and $ato.TimedOut) {
+        Write-FbLog 'Windows activation timed out.' 'WARN'
+        return
+    }
+    $atoExit = if ($ato) { $ato.ExitCode } else { $null }
+    Write-FbLog ("Windows activation did not complete (exit {0})." -f $atoExit) 'WARN'
 }
 
 function Invoke-FbOobeHandoff {
@@ -14751,6 +14965,9 @@ function Invoke-FbOobeHandoff {
     param([string]$Reason = 'cascade exhausted; handing off to OOBE')
 
     Write-FbLog ("OOBE handoff invoked: {0}" -f $Reason) 'ERROR'
+    try { Invoke-FbApplyOemFirmwareActivation } catch {
+        Write-FbLog ("OEM activation threw: {0}" -f $_.Exception.Message) 'WARN'
+    }
     Write-FbHandoffPendingMarker -Reason $Reason
     # 6.1.16: keep the WU splash painting through CBS wait / hardware / operator
     # gate. Clearing this here left a blank desktop (or a second handoff window)
@@ -16240,8 +16457,13 @@ function Invoke-FbOobeHandoff {
 
         $sysprepOk = $false
         $sysprepPower = 'Restart'
+        if ($script:FbHardwareFailSealToUefi) { $sysprepPower = 'Firmware' }
         try {
-            $sysprepOk = Invoke-SysprepToOobe -Reason ('STAGE 2: CBS settled; hardware-gate fail={0}; sysprep /oobe /reboot (customer OOBE).' -f $script:FbHardwareGateFailed) -NoCascadeFallback -PowerAction $sysprepPower
+            if ($sysprepPower -eq 'Firmware') {
+                $sysprepOk = Invoke-SysprepToOobe -Reason ('STAGE 2: hardware-gate fail; sysprep /oobe then firmware setup.') -NoCascadeFallback -PowerAction Firmware
+            } else {
+                $sysprepOk = Invoke-SysprepToOobe -Reason ('STAGE 2: CBS settled; hardware-gate fail={0}; sysprep /oobe /reboot (customer OOBE).' -f $script:FbHardwareGateFailed) -NoCascadeFallback -PowerAction Restart
+            }
         } catch {
             Write-FbLog ("OOBE handoff: Invoke-SysprepToOobe threw: {0}" -f $_.Exception.Message) 'ERROR'
             $sysprepOk = $false
@@ -18025,10 +18247,19 @@ function Test-FbWuKbAlreadyInstalled {
 }
 
 function Get-FbPnpSignedDriversCached {
-    if ($null -ne $script:FbPnpDriverCache) { return @($script:FbPnpDriverCache) }
-    $script:FbPnpDriverCache = @()
-    try { $script:FbPnpDriverCache = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop) } catch {}
-    return @($script:FbPnpDriverCache)
+    # Do not wrap Win32_PnPSignedDriver results in @(). Windows PowerShell 5.1
+    # throws "Argument types do not match" / cannot retrieve an unset
+    # $script:FbPnpDriverCache, which aborted the whole install pass.
+    if ($null -eq $script:FbPnpDriverCache) {
+        $list = New-Object System.Collections.Generic.List[object]
+        try {
+            foreach ($d in (Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop)) {
+                if ($d) { [void]$list.Add($d) }
+            }
+        } catch {}
+        $script:FbPnpDriverCache = $list
+    }
+    return $script:FbPnpDriverCache.ToArray()
 }
 
 function Test-FbWuDriverAlreadyPresent {
@@ -18041,7 +18272,7 @@ function Test-FbWuDriverAlreadyPresent {
     if ($needle.Length -lt 8) { return $false }
     $offered = $null
     try { $offered = [datetime]$OfferedDate } catch { return $false }
-    foreach ($d in @(Get-FbPnpSignedDriversCached)) {
+    foreach ($d in (Get-FbPnpSignedDriversCached)) {
         if (-not $d) { continue }
         $hw = ''
         $dev = ''
@@ -19920,6 +20151,16 @@ if ($preInstallDefenderState -eq 'disabled') {
     Set-FbDefenderRealtime -Enabled $false -Reason 'pre-install'
 }
 
+if (-not (Get-Variable -Name FbPnpDriverCache -Scope Script -ErrorAction SilentlyContinue)) {
+    $script:FbPnpDriverCache = $null
+}
+if (-not (Get-Variable -Name FbHardwareFailSealToUefi -Scope Script -ErrorAction SilentlyContinue)) {
+    $script:FbHardwareFailSealToUefi = $false
+}
+if (-not (Get-Variable -Name FbHardwareFailSealRequested -Scope Script -ErrorAction SilentlyContinue)) {
+    $script:FbHardwareFailSealRequested = $false
+}
+
 $fbHwFailSealNow = Join-Path $FbProgramDataFirstBase '.hardware-fail-seal-now'
 if (Test-Path -LiteralPath $fbHwFailSealNow) {
     $script:FbHardwareFailSealRequested = $true
@@ -19930,8 +20171,13 @@ if (Test-Path -LiteralPath $fbHwFailSealNow) {
         $script:FbHardwareFailSealToUefi = $true
         try { Remove-Item -LiteralPath $uefiSealEarly -Force -ErrorAction SilentlyContinue } catch {}
     }
-    Write-FbLog 'Hardware fail Restart: seal marker is present at loop start. Skipping Windows Update and sealing to OOBE.' 'WARN'
-    Invoke-FbOobeHandoff -Reason 'hardware-fail Restart requested seal and reboot to customer OOBE'
+    if ($script:FbHardwareFailSealToUefi) {
+        Write-FbLog 'Hardware fail Restart to UEFI: seal marker is present at loop start. Skipping Windows Update, sealing, then firmware setup.' 'WARN'
+        Invoke-FbOobeHandoff -Reason 'hardware-fail Restart to UEFI requested seal and firmware setup'
+    } else {
+        Write-FbLog 'Hardware fail Restart: seal marker is present at loop start. Skipping Windows Update and sealing to OOBE.' 'WARN'
+        Invoke-FbOobeHandoff -Reason 'hardware-fail Restart requested seal and reboot to customer OOBE'
+    }
 }
 
 while ($iter -lt $maxIterations) {
@@ -20087,7 +20333,7 @@ while ($iter -lt $maxIterations) {
     try {
         # Every pass starts with a fresh unfiltered online scan. Classifier
         # labels on rows are log-only; the pass installs everything offered.
-        Write-FbLog "[Pass $iter] Single unfiltered online scan (IsInstalled=0 and IsHidden=0)"
+        Write-FbLog "[Pass $iter] Online scan (software plus Windows Update driver catalog)"
         $available = Invoke-FbWuScan -TimeoutSeconds $ScanTimeoutSec
         $available = @(Invoke-FbHideRedundant25H2FeatureUpdates -Updates @($available) -GivenUpSet $givenUpSet)
         $count = ($available | Measure-Object).Count

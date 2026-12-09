@@ -170,6 +170,29 @@ function Initialize-FbWuEnvironment {
         $null = $svcMgr.AddService2($script:FbWuMicrosoftUpdateServiceId, 7, '')
     } catch {}
 
+    # Problem-28 audio and trackpad devices stay missing when driver search
+    # is off. The customer Windows Update page then has nothing to offer.
+    try {
+        $driverSearchKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'
+        if (-not (Test-Path -LiteralPath $driverSearchKey)) {
+            New-Item -Path $driverSearchKey -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+        $searchOrder = $null
+        try { $searchOrder = (Get-ItemProperty -LiteralPath $driverSearchKey -Name 'SearchOrderConfig' -ErrorAction SilentlyContinue).SearchOrderConfig } catch {}
+        if ($null -eq $searchOrder -or [int]$searchOrder -eq 0) {
+            Set-ItemProperty -LiteralPath $driverSearchKey -Name 'SearchOrderConfig' -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+            try { Write-FbLog 'Windows Update driver search was off. It is enabled for this device.' 'WARN' } catch {}
+        }
+        $driverPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'
+        if (Test-Path -LiteralPath $driverPolicy) {
+            Remove-ItemProperty -LiteralPath $driverPolicy -Name 'DontSearchWindowsUpdate' -Force -ErrorAction SilentlyContinue
+        }
+        $wuPolDrivers = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+        if (Test-Path -LiteralPath $wuPolDrivers) {
+            Remove-ItemProperty -LiteralPath $wuPolDrivers -Name 'ExcludeWUDriversInQualityUpdate' -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+
     # Pin WU to the already-installed feature release for this imaging pass only
     # (cleared at seal). Blocks N+1 offers (e.g. 26H2 while on 25H2) and same-version
     # enablement re-offers without hiding quality/security LCUs. After seal, TRV is
@@ -626,6 +649,33 @@ function Invoke-FbWuScan {
 
         $result = $searcher.Search("IsInstalled=0 and IsHidden=0")
 
+        # Sound, trackpad, and other device drivers are usually omitted from
+        # IsInstalled=0. They are published on the Windows Update service as
+        # Type=Driver, including browse-only offers. Keep each search result
+        # on its COM collection. Windows PowerShell 5.1 throws
+        # "Argument types do not match" if those COM objects are stored in a
+        # List or enumerated with @().
+        $driverResultA = $null
+        $driverResultB = $null
+        $driverScanNote = ''
+        try {
+            $driverSearcher = $session.CreateUpdateSearcher()
+            $driverSearcher.Online = $true
+            $driverSearcher.ServerSelection = 2
+            try {
+                $driverResultA = $driverSearcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=0")
+            } catch {
+                if (-not $driverScanNote) { $driverScanNote = $_.Exception.Message }
+            }
+            try {
+                $driverResultB = $driverSearcher.Search("IsInstalled=0 and Type='Driver' and BrowseOnly=1 and IsHidden=0")
+            } catch {
+                if (-not $driverScanNote) { $driverScanNote = $_.Exception.Message }
+            }
+        } catch {
+            if (-not $driverScanNote) { $driverScanNote = $_.Exception.Message }
+        }
+
         $criticalCategoryHints = @('Security Updates','Critical Updates','Definition Updates')
         $cumulativeKeywordHints = @('Cumulative','Rollup','Servicing Stack','Latest Cumulative','LCU','SSU')
 
@@ -670,8 +720,17 @@ function Invoke-FbWuScan {
         $updates = @()
         $hidden25H2 = @()
         $hiddenBaseline = @()
-        for ($i = 0; $i -lt $result.Updates.Count; $i++) {
-            $u = $result.Updates.Item($i)
+        $seenIds = @{}
+        $driverCatalogAdded = 0
+        # Dot-source this in the for-loop. Do not pass the COM update as a
+        # function argument: Windows PowerShell 5.1 then throws
+        # "Argument types do not match" on Categories/KBArticleIDs.
+        $addOffer = {
+            if (-not $u) { continue }
+            $seenId = ''
+            try { $seenId = [string]$u.Identity.UpdateID } catch { $seenId = '' }
+            if ($seenId -and $seenIds.ContainsKey($seenId)) { continue }
+            if ($seenId) { $seenIds[$seenId] = $true }
 
             $catNames = @()
             for ($c = 0; $c -lt $u.Categories.Count; $c++) {
@@ -829,12 +888,35 @@ function Invoke-FbWuScan {
                 DriverVerDate    = $driverDateText
                 Identity     = [pscustomobject]@{ UpdateID = [string]$u.Identity.UpdateID }
             }
+            if ($fromDriverCatalog) { $driverCatalogAdded++ }
+        }
+
+        $fromDriverCatalog = $false
+        for ($i = 0; $i -lt $result.Updates.Count; $i++) {
+            $u = $result.Updates.Item($i)
+            . $addOffer
+        }
+        if ($driverResultA) {
+            $fromDriverCatalog = $true
+            for ($di = 0; $di -lt $driverResultA.Updates.Count; $di++) {
+                $u = $driverResultA.Updates.Item($di)
+                . $addOffer
+            }
+        }
+        if ($driverResultB) {
+            $fromDriverCatalog = $true
+            for ($di = 0; $di -lt $driverResultB.Updates.Count; $di++) {
+                $u = $driverResultB.Updates.Item($di)
+                . $addOffer
+            }
         }
 
         return [pscustomobject]@{
-            Updates        = @($updates)
-            Hidden25H2     = @($hidden25H2)
-            HiddenBaseline = @($hiddenBaseline)
+            Updates            = @($updates)
+            Hidden25H2         = @($hidden25H2)
+            HiddenBaseline     = @($hiddenBaseline)
+            DriverCatalogAdded = [int]$driverCatalogAdded
+            DriverScanNote     = [string]$driverScanNote
         }
     } -ArgumentList @(
         $script:FbWuMicrosoftUpdateServiceId,
@@ -864,6 +946,18 @@ function Invoke-FbWuScan {
         } elseif ($payload.PSObject -and ($payload.PSObject.Properties.Name -contains 'Updates')) {
             $rows = @($payload.Updates)
             try { $hiddenRows = @($payload.Hidden25H2) } catch { $hiddenRows = @() }
+            try {
+                $addedDrivers = 0
+                try { $addedDrivers = [int]$payload.DriverCatalogAdded } catch { $addedDrivers = 0 }
+                if ($addedDrivers -gt 0) {
+                    Write-FbLog ("Windows Update driver catalog added {0} driver update(s) that the default scan did not list." -f $addedDrivers) 'WARN'
+                }
+                $driverNote = ''
+                try { $driverNote = [string]$payload.DriverScanNote } catch {}
+                if ($driverNote) {
+                    Write-FbLog ("Windows Update driver catalog search failed: {0}" -f $driverNote) 'WARN'
+                }
+            } catch {}
             try {
                 foreach ($hb in @($payload.HiddenBaseline)) {
                     if (-not $hb) { continue }

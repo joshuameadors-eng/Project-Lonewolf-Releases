@@ -1416,7 +1416,7 @@ try {
                                 <Border Name="PassStatusHost" VerticalAlignment="Center" Padding="12,4,12,4" Background="#FF050A12" BorderBrush="#FFFF9800" BorderThickness="1" CornerRadius="14" Opacity="1" Margin="0,0,8,0">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Name="PassStatusLabel" Text="STATUS" FontSize="11" FontWeight="Bold" Foreground="#FFFF9800" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                        <TextBlock Name="PassText" Text="Downloading and installing updates" FontSize="13" FontFamily="Segoe UI" FontWeight="SemiBold" Foreground="#FFFF9800" VerticalAlignment="Center"/>
+                                        <TextBlock Name="PassText" Text="Checking for updates" FontSize="13" FontFamily="Segoe UI" FontWeight="SemiBold" Foreground="#FFFF9800" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>
@@ -2212,11 +2212,26 @@ function Invoke-FbSplashHardwareFailRestart {
     }
 }
 
+function Get-FbSplashOsBootId {
+    try {
+        $osBoot = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $bootStamp = $osBoot.LastBootUpTime
+        if ($bootStamp -isnot [datetime]) { $bootStamp = [datetime]$bootStamp }
+        return $bootStamp.ToUniversalTime().ToString('o')
+    } catch { return '' }
+}
+
 function Get-FbSplashRebootCount {
-    # 5.4.21: REBOOTS is RebootIterations (reboots this loop issued).
-    # BootCount-1 is fallback only when RI is still 0 (pre-5.4.21 state).
+    # REBOOTS counts restarts that have already happened. RebootIterations
+    # is written when the restart is requested, so on that same boot the
+    # pill stays at the previous count. After LastBootUpTime changes, the
+    # new boot shows the issued count. Older state files with no boot id
+    # still show RebootIterations. BootCount-1 is only the fallback when
+    # no reboot has been issued.
     $fromRi = 0
     $fromBoot = 0
+    $issuedAt = ''
+    $hasBootId = $false
     try {
         $statePath = Join-Path $FbRoot 'wu-state.json'
         if (Test-Path -LiteralPath $statePath) {
@@ -2230,8 +2245,19 @@ function Get-FbSplashRebootCount {
                     if ($bc -gt 1) { $fromBoot = $bc - 1 }
                 } catch { $fromBoot = 0 }
             }
+            if ($diskState.PSObject.Properties.Name -contains 'RebootCountBootId') {
+                $hasBootId = $true
+                $issuedAt = [string]$diskState.RebootCountBootId
+            }
         }
     } catch {}
+    if ($fromRi -gt 0 -and $hasBootId) {
+        $nowBoot = Get-FbSplashOsBootId
+        if ($issuedAt -and $nowBoot -and ($issuedAt -eq $nowBoot)) {
+            return [math]::Max(0, $fromRi - 1)
+        }
+        return $fromRi
+    }
     return $(if ($fromRi -gt 0) { $fromRi } else { $fromBoot })
 }
 
@@ -3915,19 +3941,7 @@ function Get-FbSplashStateVersionText {
         if (Test-Path -LiteralPath $statePath) {
             try {
                 $diskState = Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-                $reboots = 0
-                $fromRi = 0
-                $fromBoot = 0
-                if ($diskState.PSObject.Properties.Name -contains 'RebootIterations') {
-                    try { $fromRi = [math]::Max(0, [int]$diskState.RebootIterations) } catch { $fromRi = 0 }
-                }
-                if ($diskState.PSObject.Properties.Name -contains 'BootCount') {
-                    try {
-                        $bc = [int]$diskState.BootCount
-                        if ($bc -gt 1) { $fromBoot = $bc - 1 }
-                    } catch { $fromBoot = 0 }
-                }
-                $reboots = if ($fromRi -gt 0) { $fromRi } else { $fromBoot }
+                $reboots = Get-FbSplashRebootCount
                 if ($reboots -gt 0) { [void]$parts.Add(("Restarts $reboots")) }
                 elseif ($diskState.PSObject.Properties.Name -contains 'BootCount' -and [int]$diskState.BootCount -gt 0) {
                     [void]$parts.Add(('Boot {0}' -f [int]$diskState.BootCount))

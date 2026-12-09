@@ -66,17 +66,17 @@ $FirstBaseScriptVersion = @{
 
     'Build-UsbStick.ps1'               = '1.1.0'
 
-    'Invoke-WindowsUpdateLoop.ps1'       = '1.0.62'
+    'Invoke-WindowsUpdateLoop.ps1'       = '1.0.65'
 
     'SetupComplete.cmd'                = '1.0.16'
 
 
 
-    'FirstBaseWuEngine.ps1'            = '1.0.11'
+    'FirstBaseWuEngine.ps1'            = '1.0.13'
 
 
 
-    'Show-UpdateProgress.ps1'          = '3.0.40'
+    'Show-UpdateProgress.ps1'          = '3.0.41'
 
 
 

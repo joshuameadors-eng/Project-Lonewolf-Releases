@@ -631,7 +631,8 @@ function Write-LWPreSplitCurrentMarkers {
         [Parameter(Mandatory)] [string] $ImageVersion,
         [string] $UpdatedUtc,
         [string] $InstallLcuKb = '',
-        [string] $OsBuild = ''
+        [string] $OsBuild = '',
+        [string] $ImageBuildDate = ''
     )
     if ([string]::IsNullOrWhiteSpace($PreSplitRoot)) { return }
     $ed = Get-LWWindowsEdition $Edition
@@ -639,13 +640,29 @@ function Write-LWPreSplitCurrentMarkers {
     if ([string]::IsNullOrWhiteSpace($UpdatedUtc)) {
         $UpdatedUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     }
-    $imageBuildDate = [string](Get-LWCanonicalImageBuildDateYmd -ImageVersion $ImageVersion -UpdatedUtc $UpdatedUtc)
+    if ([string]::IsNullOrWhiteSpace($ImageBuildDate) -and -not [string]::IsNullOrWhiteSpace($SetDir)) {
+        $manPath = Join-Path $SetDir 'presplit-manifest.json'
+        if (Test-Path -LiteralPath $manPath) {
+            try {
+                $man = Get-Content -Raw -LiteralPath $manPath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                if ($man.PSObject.Properties['imageBuildDate'] -and $man.imageBuildDate) {
+                    $ImageBuildDate = [string]$man.imageBuildDate
+                }
+                if ([string]::IsNullOrWhiteSpace($OsBuild) -and $man.PSObject.Properties['osBuild'] -and $man.osBuild) {
+                    $OsBuild = [string]$man.osBuild
+                }
+            } catch { }
+        }
+    }
+    # imageBuildDate is the Windows image day. updatedUtc and producedUtc are when we staged it.
+    $imageBuildDate = [string](Get-LWCanonicalImageBuildDateYmd -ImageVersion $ImageVersion -ExplicitBuildDate $ImageBuildDate)
     $payload = [ordered]@{
         imageVersion    = $ImageVersion
         imageBuildDate  = $imageBuildDate
         windowsEdition  = $ed
         arch            = $arch
         updatedUtc      = $UpdatedUtc
+        producedUtc     = $UpdatedUtc
     }
     if (-not [string]::IsNullOrWhiteSpace($InstallLcuKb)) { $payload.installLcuKb = [string]$InstallLcuKb }
     if (-not [string]::IsNullOrWhiteSpace($OsBuild)) { $payload.osBuild = [string]$OsBuild }
@@ -680,8 +697,8 @@ function Write-LWPreSplitCurrentMarkers {
 # ---------------------------------------------------------------------------
 # Write-LWRemoteVersionJson / Read-LWRemoteVersionSku
 #   version.json beside current.json — per-SKU imageVersion + imageBuildDate.
-#   Canonical display/compare date heals UUP ISO LastWrite traps (2024-04-01)
-#   when updatedUtc / staging day is the real Image Ready day.
+#   imageBuildDate is the Windows image day. updatedUtc / producedUtc are when
+#   the package was staged.
 # ---------------------------------------------------------------------------
 function Write-LWRemoteVersionJson {
     param(
@@ -733,6 +750,7 @@ function Write-LWRemoteVersionJson {
                     imageVersion   = $iv
                     imageBuildDate = $ymd
                     updatedUtc     = $upd
+                    producedUtc    = $upd
                 }
                 if (-not [string]::IsNullOrWhiteSpace($lcuKb)) { $skuDoc.installLcuKb = $lcuKb }
                 if (-not [string]::IsNullOrWhiteSpace($osBuild)) { $skuDoc.osBuild = $osBuild }
@@ -871,18 +889,221 @@ function Test-LWPreSplitSourceMatchesIso {
 }
 
 # ---------------------------------------------------------------------------
+# Windows image build time (not when Keyes/LoneWolf staged the package).
+#   UUP compile tokens look like 26100.7171.250908-1709 (YYMMDD-HHMM, UTC).
+#   install.wim/esd Created from DISM is the other source. Filesystem
+#   LastWriteTime and staging UtcNow are not the image date.
+# ---------------------------------------------------------------------------
+function ConvertFrom-LWUupBuildToken {
+    param([string] $Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $best = $null
+    foreach ($m in [regex]::Matches([string]$Text, '\d+\.\d+\.(\d{2})(\d{2})(\d{2})-(\d{2})(\d{2})')) {
+        $yy = [int]$m.Groups[1].Value
+        $mo = [int]$m.Groups[2].Value
+        $dd = [int]$m.Groups[3].Value
+        $hh = [int]$m.Groups[4].Value
+        $mi = [int]$m.Groups[5].Value
+        if ($mo -lt 1 -or $mo -gt 12 -or $dd -lt 1 -or $dd -gt 31 -or $hh -gt 23 -or $mi -gt 59) { continue }
+        try {
+            $dt = [datetime]::new(2000 + $yy, $mo, $dd, $hh, $mi, 0, [DateTimeKind]::Utc)
+        } catch { continue }
+        if (-not $best -or $dt -gt $best) { $best = $dt }
+    }
+    return $best
+}
+
+function Find-LWUupBuildStampUtc {
+    param(
+        [string] $HintRoot = '',
+        [string] $ImagePath = ''
+    )
+    $best = ConvertFrom-LWUupBuildToken $ImagePath
+    $cursor = [string]$ImagePath
+    for ($i = 0; $i -lt 6 -and -not [string]::IsNullOrWhiteSpace($cursor); $i++) {
+        try { $parent = [System.IO.Path]::GetDirectoryName($cursor) } catch { $parent = $null }
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $cursor) { break }
+        $leaf = [System.IO.Path]::GetFileName($parent.TrimEnd('\', '/'))
+        $dt = ConvertFrom-LWUupBuildToken $leaf
+        if ($dt -and ((-not $best) -or ($dt -gt $best))) { $best = $dt }
+        $cursor = $parent
+    }
+    $dirs = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($HintRoot)) {
+        [void]$dirs.Add($HintRoot)
+        [void]$dirs.Add((Join-Path $HintRoot 'UUPs'))
+    }
+    foreach ($dir in $dirs) {
+        if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)) {
+            $dt = ConvertFrom-LWUupBuildToken $f.Name
+            if ($dt -and ((-not $best) -or ($dt -gt $best))) { $best = $dt }
+        }
+    }
+    return $best
+}
+
+function Resolve-LWImageBuildStamp {
+    param(
+        [string] $ImagePath = '',
+        [string] $HintRoot = ''
+    )
+    $wimUtc = $null
+    $osBuild = ''
+    if (-not [string]::IsNullOrWhiteSpace($ImagePath) -and (Test-Path -LiteralPath $ImagePath)) {
+        $ext = [System.IO.Path]::GetExtension($ImagePath)
+        if ($ext -match '(?i)\.(wim|esd|swm)$') {
+            try {
+                $images = @(Get-WindowsImage -ImagePath $ImagePath -ErrorAction Stop)
+                $bestImg = $null
+                $bestVer = $null
+                foreach ($img in $images) {
+                    $ver = $null
+                    try { $ver = [version]([string]$img.Version) } catch { $ver = $null }
+                    if (-not $bestImg -or ($ver -and ((-not $bestVer) -or ($ver -gt $bestVer)))) {
+                        $bestImg = $img
+                        $bestVer = $ver
+                    }
+                }
+                if ($bestImg -and $bestImg.Created) {
+                    $c = [datetime]$bestImg.Created
+                    if ($c.Kind -eq [DateTimeKind]::Utc) {
+                        $wimUtc = $c
+                    } else {
+                        $wimUtc = [datetime]::SpecifyKind($c, [DateTimeKind]::Local).ToUniversalTime()
+                    }
+                }
+                $verText = ''
+                if ($bestImg) { $verText = [string]$bestImg.Version }
+                if ($verText -match '\d+\.\d+\.(\d+\.\d+)') { $osBuild = $Matches[1] }
+            } catch { }
+        }
+    }
+    $uupUtc = Find-LWUupBuildStampUtc -HintRoot $HintRoot -ImagePath $ImagePath
+    $chosen = $null
+    $source = ''
+    if ($wimUtc -and $uupUtc) {
+        $ageMin = ([datetime]::UtcNow - $wimUtc.ToUniversalTime()).TotalMinutes
+        $uupDays = ([datetime]::UtcNow - $uupUtc.ToUniversalTime()).TotalDays
+        # DISM export sometimes stamps Created as "now". Prefer the UUP compile token then.
+        if ($ageMin -ge -5 -and $ageMin -lt 180 -and $uupDays -gt 2) {
+            $chosen = $uupUtc
+            $source = 'uup-build'
+        } else {
+            $chosen = $wimUtc
+            $source = 'wim-created'
+        }
+    } elseif ($wimUtc) {
+        $chosen = $wimUtc
+        $source = 'wim-created'
+    } elseif ($uupUtc) {
+        $chosen = $uupUtc
+        $source = 'uup-build'
+    } else {
+        return $null
+    }
+    return [pscustomobject]@{
+        Utc     = $chosen.ToUniversalTime()
+        Source  = $source
+        OsBuild = $osBuild
+    }
+}
+
+# Replace the trailing folder stamp (and the home/pro month-day segment when
+# present) with the Windows image build time. Leaves release, edition, and arch.
+function Update-LWImageVersionBuildStamp {
+    param(
+        [string] $ImageVersion,
+        [DateTime] $BuildUtc = [DateTime]::MinValue
+    )
+    if ([string]::IsNullOrWhiteSpace($ImageVersion) -or $BuildUtc -eq [DateTime]::MinValue) {
+        return $ImageVersion
+    }
+    $u = $BuildUtc
+    if ($u.Kind -ne [DateTimeKind]::Utc) { $u = $u.ToUniversalTime() }
+    $stamp = $u.ToString("yyyyMMdd'T'HHmmss'Z'")
+    $md = '{0}-{1}' -f [int]$u.Month, [int]$u.Day
+    $v = [regex]::Replace($ImageVersion, '-\d{8}T\d{6}Z$', '')
+    if ($v -match '(?i)^(.*?-(?:home|pro)-)\d{1,2}-\d{1,2}(-(amd64|arm64))$') {
+        $v = $Matches[1] + $md + $Matches[2]
+    }
+    return ($v + '-' + $stamp)
+}
+
+# Rename a finished set so its folder stamp matches the Windows image build
+# time, and write that date into the manifest and current markers.
+# updatedUtc / producedUtc stay the time the package was staged.
+function Sync-LWPreSplitSetImageDate {
+    param(
+        [Parameter(Mandatory)] [string] $PreSplitRoot,
+        [Parameter(Mandatory)] [string] $SetDir,
+        [Parameter(Mandatory)] [DateTime] $BuildUtc,
+        [string] $Arch = 'AMD64',
+        [string] $Edition = 'Pro',
+        [string] $OsBuild = '',
+        [string] $UpdatedUtc = ''
+    )
+    if (-not (Test-Path -LiteralPath $SetDir)) { return $SetDir }
+    $leaf = Split-Path -Leaf $SetDir
+    $fresh = Update-LWImageVersionBuildStamp -ImageVersion $leaf -BuildUtc $BuildUtc
+    if ([string]::IsNullOrWhiteSpace($fresh)) { $fresh = $leaf }
+    $dest = $SetDir
+    if ($fresh -ne $leaf) {
+        $parent = Split-Path -Parent $SetDir
+        $dest = Join-Path $parent $fresh
+        if (Test-Path -LiteralPath $dest) { return $SetDir }
+        Rename-Item -LiteralPath $SetDir -NewName $fresh -ErrorAction Stop
+    }
+    $u = $BuildUtc
+    if ($u.Kind -ne [DateTimeKind]::Utc) { $u = $u.ToUniversalTime() }
+    $ymd = $u.ToString('yyyy-MM-dd')
+    $imageUtc = $u.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $manPath = Join-Path $dest 'presplit-manifest.json'
+    $produced = $UpdatedUtc
+    if (Test-Path -LiteralPath $manPath) {
+        try {
+            $man = Get-Content -Raw -LiteralPath $manPath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($produced)) {
+                if ($man.PSObject.Properties['producedUtc'] -and $man.producedUtc) { $produced = [string]$man.producedUtc }
+                elseif ($man.PSObject.Properties['updatedUtc'] -and $man.updatedUtc) { $produced = [string]$man.updatedUtc }
+                elseif ($man.PSObject.Properties['createdUtc'] -and $man.createdUtc) { $produced = [string]$man.createdUtc }
+            }
+            $man | Add-Member -NotePropertyName imageVersion -NotePropertyValue $fresh -Force
+            $man | Add-Member -NotePropertyName imageBuildDate -NotePropertyValue $ymd -Force
+            $man | Add-Member -NotePropertyName imageBuildUtc -NotePropertyValue $imageUtc -Force
+            if (-not [string]::IsNullOrWhiteSpace($OsBuild)) {
+                $man | Add-Member -NotePropertyName osBuild -NotePropertyValue $OsBuild -Force
+            }
+            if (-not [string]::IsNullOrWhiteSpace($produced)) {
+                $man | Add-Member -NotePropertyName producedUtc -NotePropertyValue $produced -Force
+            }
+            [System.IO.File]::WriteAllText($manPath, ($man | ConvertTo-Json -Depth 8),
+                [System.Text.UTF8Encoding]::new($false))
+        } catch { }
+    }
+    if ([string]::IsNullOrWhiteSpace($produced)) {
+        $produced = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+    if (Get-Command -Name Write-LWPreSplitCurrentMarkers -ErrorAction SilentlyContinue) {
+        Write-LWPreSplitCurrentMarkers -PreSplitRoot $PreSplitRoot -SetDir $dest -Arch $Arch -Edition $Edition `
+            -ImageVersion $fresh -UpdatedUtc $produced -ImageBuildDate $ymd -OsBuild $OsBuild
+    }
+    return $dest
+}
+
+# ---------------------------------------------------------------------------
 # Get-LWImageVersionId
 #   PreSplit / Image Ready folder identity:
 #     slug  = base filename (ISO w/o extension, or folder name) lowercased,
 #             each run of [^a-z0-9]+ collapsed to '-', trimmed of leading/trailing '-'
 #     sku   = home | pro (appended when not already in the slug)
-#     stamp = staging UTC as 'yyyyMMddTHHmmssZ' (NOT ISO LastWriteTime — UUP/SkipISO
-#             media often carries preserved 2024-era timestamps that are not the
-#             rebuild day; trailing stamp drives the launcher pill + USB compare)
+#     stamp = Windows image build UTC as 'yyyyMMddTHHmmssZ' when the caller
+#             passes -StampUtc from Resolve-LWImageBuildStamp. If omitted, the
+#             stamp falls back to UtcNow so older callers still get a unique id.
+#             Do not use filesystem LastWriteTime as this stamp.
 #     id    = "<slug>-<stamp>"  (sku already in slug when present)
-#   Pass -StampUtc when minting a new set (producers use UtcNow). Matching an
-#   existing set uses Test-LWPreSplitSourceMatchesIso / current.json — do not
-#   recompute this id from LastWriteTime and expect string equality.
+#   Matching an existing set uses Test-LWPreSplitSourceMatchesIso / current.json.
+#   Do not recompute this id from LastWriteTime and expect string equality.
 # ---------------------------------------------------------------------------
 function Get-LWImageVersionId {
     param(
@@ -921,7 +1142,8 @@ function Get-LWCanonicalImageVersionId {
         [Parameter(Mandatory)] [System.IO.FileSystemInfo] $Iso,
         [string] $Edition = 'Pro',
         [string] $Arch = 'AMD64',
-        [DateTime] $StampUtc = [DateTime]::MinValue
+        [DateTime] $StampUtc = [DateTime]::MinValue,
+        [string] $ReleaseSlug = ''
     )
     $ed = (Get-LWWindowsEdition $Edition).ToLowerInvariant()
     $archKey = (Get-LWBareArch $Arch).ToLowerInvariant()
@@ -942,49 +1164,34 @@ function Get-LWCanonicalImageVersionId {
         $cursor = $parent
     }
 
-    $release = '25h2'
-    if ($blob -match '(?i)(2[4-9]h[12])') { $release = $Matches[1].ToLowerInvariant() }
-
-    $md = ''
-    # ISO-style title date after edition: home_10.12 / home-10-15 / pro.9.9
-    if ($blob -match "(?i)(?:^|[^a-z0-9])$ed[_\-.\s]+(\d{1,2})[._\-](\d{1,2})(?:[^0-9]|$)") {
-        $md = ('{0}-{1}' -f [int]$Matches[1], [int]$Matches[2])
+    $release = ''
+    if ($ReleaseSlug -match '(?i)^(2[0-9]h[12]|win[0-9]+)$') {
+        $release = $Matches[1].ToLowerInvariant()
     }
-    # UUP / SkipISO convert folders often lack title dates; keep canonical M-D segment.
-    if ([string]::IsNullOrWhiteSpace($md)) {
-        $mediaUtc = $null
-        if ($Iso.PSIsContainer) {
-            foreach ($leaf in @('install.wim', 'install.esd')) {
-                $mediaPath = Join-Path $Iso.FullName $leaf
-                if (-not (Test-Path -LiteralPath $mediaPath)) { continue }
-                try {
-                    $mediaUtc = (Get-Item -LiteralPath $mediaPath).LastWriteTimeUtc
-                    break
-                } catch { }
-            }
-            if (-not $mediaUtc) {
-                try { $mediaUtc = $Iso.LastWriteTimeUtc } catch { }
-            }
-        } else {
-            try { $mediaUtc = $Iso.LastWriteTimeUtc } catch { }
-        }
-        if (-not $mediaUtc -or $mediaUtc -eq [DateTime]::MinValue) {
-            if ($StampUtc -eq [DateTime]::MinValue) {
-                $StampUtc = [DateTime]::UtcNow
-            } elseif ($StampUtc.Kind -eq [DateTimeKind]::Unspecified) {
-                $StampUtc = [DateTime]::SpecifyKind($StampUtc, [DateTimeKind]::Utc)
-            }
-            $mediaUtc = $StampUtc.ToUniversalTime()
-        }
-        $md = ('{0}-{1}' -f [int]$mediaUtc.Month, [int]$mediaUtc.Day)
+    if (-not $release -and $blob -match '(?i)(2[0-9]h[12]|win[0-9]+)') {
+        $release = $Matches[1].ToLowerInvariant()
     }
+    if (-not $release) { $release = '25h2' }
 
+    $explicitImageStamp = ($StampUtc -ne [DateTime]::MinValue)
     if ($StampUtc -eq [DateTime]::MinValue) {
         $StampUtc = [DateTime]::UtcNow
     } elseif ($StampUtc.Kind -eq [DateTimeKind]::Unspecified) {
         $StampUtc = [DateTime]::SpecifyKind($StampUtc, [DateTimeKind]::Utc)
     }
-    $stamp = $StampUtc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'")
+    $stampUtcNorm = $StampUtc.ToUniversalTime()
+
+    $md = ''
+    if ($explicitImageStamp) {
+        # Month-day in the folder name is the image build day, same as the trailing stamp.
+        $md = ('{0}-{1}' -f [int]$stampUtcNorm.Month, [int]$stampUtcNorm.Day)
+    } else {
+        # ISO-style title date after edition: home_10.12 / home-10-15 / pro.9.9
+        if ($blob -match "(?i)(?:^|[^a-z0-9])$ed[_\-.\s]+(\d{1,2})[._\-](\d{1,2})(?:[^0-9]|$)") {
+            $md = ('{0}-{1}' -f [int]$Matches[1], [int]$Matches[2])
+        }
+    }
+    $stamp = $stampUtcNorm.ToString("yyyyMMdd'T'HHmmss'Z'")
 
     $parts = New-Object System.Collections.Generic.List[string]
     [void]$parts.Add($release)
@@ -1121,11 +1328,10 @@ function Resolve-LWPreSplitSetDirForImageVersion {
     return ''
 }
 
-# Canonical Windows image calendar day for display / rebuild advice.
-# Prefers an explicit imageBuildDate, then the folder stamp — unless that stamp
-# is clearly a UUP/SkipISO preserved LastWrite (days before staging updatedUtc),
-# in which case the staging day wins (e.g. stamp 2024-04-01 + updatedUtc 2026-10-13
-# → 2026-10-13).
+# Calendar day of the Windows image itself.
+# Explicit imageBuildDate wins, then the folder stamp (yyyyMMdd from the
+# image-version id). updatedUtc is when the package was produced and is not
+# an image date, so it is ignored here.
 function Get-LWCanonicalImageBuildDateYmd {
     param(
         [string] $ImageVersion,
@@ -1136,25 +1342,7 @@ function Get-LWCanonicalImageBuildDateYmd {
         return $Matches[1]
     }
     $stampYmd = [string](Get-LWImageVersionBuildDateYmd -ImageVersion $ImageVersion)
-    $updYmd = ''
-    if (-not [string]::IsNullOrWhiteSpace($UpdatedUtc)) {
-        try {
-            $dt = [datetime]::Parse([string]$UpdatedUtc, $null,
-                [System.Globalization.DateTimeStyles]::RoundtripKind)
-            $updYmd = $dt.ToUniversalTime().ToString('yyyy-MM-dd')
-        } catch {
-            if ($UpdatedUtc -match '^(\d{4}-\d{2}-\d{2})') { $updYmd = $Matches[1] }
-        }
-    }
-    if ($stampYmd -and $updYmd) {
-        try {
-            $stampDay = [datetime]::ParseExact($stampYmd, 'yyyy-MM-dd', $null)
-            $updDay = [datetime]::ParseExact($updYmd, 'yyyy-MM-dd', $null)
-            if ($stampDay -lt $updDay.AddDays(-2)) { return $updYmd }
-        } catch { }
-    }
     if ($stampYmd) { return $stampYmd }
-    if ($updYmd) { return $updYmd }
     return ''
 }
 

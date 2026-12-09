@@ -174,6 +174,12 @@ param(
     # Public Drive folder → USB over HTTPS (no local ShareRoot cache). npm start / packaged when Desktop absent.
     [switch] $DriveHttpDirect,
     [string] $DriveHttpFolderId = '',
+    # Quick Update image identity from the same Image Ready source the Builder shows
+    # (Drive version.json). When set, do not compare the stick to local UUP.
+    [string] $QuickUpdateImageVersion = '',
+    [string] $QuickUpdateImageBuildDate = '',
+    [string] $QuickUpdateInstallLcuKb = '',
+    [string] $QuickUpdateOsBuild = '',
     # Packaged Full Rebuild: base URL for bin/WinPeUi-AMD64.zip + WinPeUi-ARM64.zip
     # (raw.githubusercontent.com/.../dev|main/bin). Empty = local trees only (npm start).
     [string] $WinPeUiZipBaseUrl = ''
@@ -3750,7 +3756,7 @@ $workerDiskBlock = {
                 try {
                     J @{ event='log'; disk=$DiskNumber; message='Refreshing install image: downloading Image Ready from Drive' }
                     Invoke-LwDriveHttpMediaToVolume -DiskNumber $DiskNumber -DestRoot $dl -FolderId $DriveHttpFolderId `
-                        -Arch $WorkflowType -Edition $WindowsEdition
+                        -Arch $WorkflowType -Edition $WindowsEdition -InstallSwmOnly
                     if (Test-Path -LiteralPath (Join-Path $dl 'sources\install.swm')) { $refreshSet = $dl }
                 } catch {
                     J @{ event='log'; disk=$DiskNumber; message=("Refreshing install image: Drive download skipped ({0})" -f $_.Exception.Message) }
@@ -4856,7 +4862,20 @@ try {
     $lcuImageVersion = ''
     $lcuImageBuildDate = ''
     $lcuPreRoot = ''
-    if ($OverlayOnly -and (Get-Command -Name Get-LwDestageUupLayout -ErrorAction SilentlyContinue)) {
+    # Google Drive Quick Update must compare against Drive version.json, not the
+    # local UUP PreSplit folder (that folder can still be an older image).
+    $overlayDriveImage = $OverlayOnly -and ($resolvedMediaSource -eq 'googleDrive' -or $DriveHttpDirect)
+    if ($overlayDriveImage) {
+        if (-not [string]::IsNullOrWhiteSpace($QuickUpdateImageVersion)) {
+            $lcuImageVersion = [string]$QuickUpdateImageVersion
+            $lcuImageBuildDate = [string]$QuickUpdateImageBuildDate
+            if (-not [string]::IsNullOrWhiteSpace($QuickUpdateInstallLcuKb)) { $installLcuKb = [string]$QuickUpdateInstallLcuKb }
+            if (-not [string]::IsNullOrWhiteSpace($QuickUpdateOsBuild)) { $osBuildStamp = [string]$QuickUpdateOsBuild }
+            EmitLog -Disk 0 -Msg ("lcu: Quick Update Image Ready is Drive imageVersion=$lcuImageVersion imageBuildDate=$lcuImageBuildDate")
+        } else {
+            EmitLog -Disk 0 -Msg 'lcu: Quick Update could not read the Google Drive image identity; install*.swm will not be replaced'
+        }
+    } elseif ($OverlayOnly -and (Get-Command -Name Get-LwDestageUupLayout -ErrorAction SilentlyContinue)) {
         try { $lcuPreRoot = [string](Get-LwDestageUupLayout).PreSplitRoot } catch { }
     } elseif (-not [string]::IsNullOrWhiteSpace($PreSplitRoot)) {
         $lcuPreRoot = [string]$PreSplitRoot

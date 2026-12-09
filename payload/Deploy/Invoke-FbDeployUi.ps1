@@ -394,20 +394,33 @@ function Get-FbUiBuildInfo {
             if ($resolved.ImageVersion) { $info.ImageVersion = [string]$resolved.ImageVersion }
             if ($resolved.WindowsEdition) { $info.WindowsEdition = [string]$resolved.WindowsEdition }
             if ($resolved.ImageBuildDate) { $info.ImageBuildDate = [string]$resolved.ImageBuildDate }
-            # WinPE badge: "Home | 2026-10-13" (fills the former empty "—" marker).
-            $parts = @()
-            if ($info.WindowsEdition) { $parts += [string]$info.WindowsEdition }
-            if ($info.ImageBuildDate) { $parts += [string]$info.ImageBuildDate }
-            elseif ($info.ImageVersion -match '(\d{8})T\d{6}Z$') {
-                $d = $Matches[1]
-                $parts += ('{0}-{1}-{2}' -f $d.Substring(0, 4), $d.Substring(4, 2), $d.Substring(6, 2))
-            } elseif ($info.ImageVersion) {
-                $parts += [string]$info.ImageVersion
+            $badge = ''
+            if (Get-Command Format-FbWindowsImageBadge -ErrorAction SilentlyContinue) {
+                $badge = [string](Format-FbWindowsImageBadge -Identity $resolved)
             }
-            if ($parts.Count -gt 0) { $info.ImageBuildDate = ($parts -join ' | ') }
+            if (-not $badge) { $badge = [string]$info.ImageBuildDate }
+            if ($badge) { $info.ImageBuildDate = $badge }
         }
     } catch {}
     return $info
+}
+
+function Update-FbUiStateIdentity {
+    param($State)
+    if (-not $State) { return }
+    $build = Get-FbUiBuildInfo
+    if (-not $build) { return }
+    if ($build.PayloadVersion) { $State.PayloadVersion = [string]$build.PayloadVersion }
+    if ($build.Script) { $State.Script = [string]$build.Script }
+    if ($build.Launcher) { $State.Launcher = [string]$build.Launcher }
+    if ($build.ImageBuildDate) { $State.ImageBuildDate = [string]$build.ImageBuildDate }
+    try {
+        switch ($Dev) {
+            'Yes' { $State.Dev = $true }
+            'No'  { $State.Dev = $false }
+            default { $State.Dev = [bool]$build.Destage -or [bool]$build.Dev }
+        }
+    } catch {}
 }
 
 function Update-FbUiOverallPercent($state) {
@@ -1004,6 +1017,7 @@ try {
         if ($Action -eq 'Init') {
             Update-FbUiOverallPercent $state
         }
+        Update-FbUiStateIdentity -State $state
 
         Write-FbUiState $state
         $wpfOk = Ensure-FbWinPeUiHost -StateFilePath $StateFile -State $state

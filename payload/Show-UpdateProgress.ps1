@@ -3429,6 +3429,12 @@ function Resolve-FbSplashDisplayPhase {
     if (Test-FbSplashAuditStatusPhase -Phase $phase) {
         $script:FbSplashCompletedLatch = $false
         $script:FbSplashLastStatusUpdatedAt = $updatedAt
+        # Post-YouTube / STAGE 2 settle can briefly leave Phase=Waiting while the
+        # message already says Sealing. Promote so STATUS and cards stay sealed.
+        if (($phase -eq 'Waiting' -or $phase -eq 'preparing-handoff') -and
+            $stateMsg -match '(?i)seal|sysprep|opening windows setup|opening firmware') {
+            return 'Sealing'
+        }
         return $phase
     }
     $inflight = $null
@@ -3862,7 +3868,19 @@ function Set-FbSplashHandoffLayout {
     $countdown = $false
     $accent = '#FF22D3EE'
     $phaseKey = [string]$Phase
-    if ($phaseKey -match '^(?i)(Waiting|preparing-handoff)$') { $noticeKind = 'Settle'; $countdown = $true }
+    if ($phaseKey -match '^(?i)(Waiting|preparing-handoff)$') {
+        # After YouTube/Settings, settle messages say Sealing. Keep cards covered.
+        if ([string]$Message -match '(?i)seal|sysprep|opening windows setup|opening firmware') {
+            $noticeKind = 'Seal'
+            $countdown = $false
+            if ([string]::IsNullOrWhiteSpace($Header) -or $Header -match '(?i)waiting for windows') { $Header = 'Sealing' }
+            if ([string]::IsNullOrWhiteSpace($StatusText) -or $StatusText -eq 'Waiting') { $StatusText = 'Sealing' }
+            try { Set-FbSplashPassStatus -Text 'Sealing' -Phase 'Sealing' -Message $Message } catch {}
+        } else {
+            $noticeKind = 'Settle'
+            $countdown = $true
+        }
+    }
     elseif ($phaseKey -match '^(?i)(HardwarePass|checks-pass)$') { $noticeKind = 'Passed'; $spinner = $false; $accent = '#FF66BB6A' }
     elseif ($phaseKey -match '^(?i)(HardwareFail|checks-fail)$') { $noticeKind = 'Failed'; $spinner = $false; $accent = '#FFEF5350' }
     elseif ($phaseKey -match '^(?i)(gate-fail-restart)$') { $noticeKind = 'Failed'; $spinner = $false; $accent = '#FFEF5350' }
@@ -4413,8 +4431,18 @@ function Set-FbSplashStatusSurfaceFromPhase {
         Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying updates' -Detail '' -Spinner -Accent '#FF22D3EE'
         return
     }
+    if ($displayPhase -match '^(?i)(Sealing|sealing|gate-fail-restart|HardwareFail|checks-fail|OperatorGate|close-wait|HardwarePass|checks-pass|HardwareGate|HardwareChecks|running-checks|Skipped)$') {
+        # Seal and operator/hardware surfaces cover the update list.
+        try { Set-FbSplashHandoffLayout -Phase $displayPhase -Message $stateMsg } catch {}
+        return
+    }
+    if ($displayPhase -match '^(?i)(Waiting|preparing-handoff)$' -and
+        $stateMsg -match '(?i)seal|sysprep|opening windows setup|opening firmware') {
+        try { Set-FbSplashHandoffLayout -Phase 'Sealing' -Message $stateMsg } catch {}
+        return
+    }
     if ($HasRows -and $displayPhase -match '^(?i)(Waiting|preparing-handoff|Verifying|FinalCheck|Checking|Scanning)$') {
-        # The update list stays. Do not cover it with a notice that rebuilds every tick.
+        # The update list stays during settle/verify. Seal uses Sealing phase instead.
         Clear-FbSplashHandoffLayout
         return
     }

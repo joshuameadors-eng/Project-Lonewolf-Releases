@@ -142,7 +142,7 @@ if ($LaunchHost -and -not $Library) {
 # Windows PowerShell 5.1 (ErrorActionPreference is optimized).
 Set-Variable -Name ErrorActionPreference -Value SilentlyContinue -Scope Script
 
-$FbImVersion = '2.0.45'
+$FbImVersion = '2.0.46'
 
 function Initialize-FbImWpf {
     # Must run BEFORE Show-FbImWindow is invoked. Parameter binding resolves
@@ -3247,17 +3247,17 @@ function Show-FbImWindow {
                     BorderBrush="#FFEF5350"
                     ToolTip="Stop updates if running, remove setup files, and return this PC to the customer setup screens."/>
           </WrapPanel>
-          <StackPanel Name="PowerSection" Visibility="Collapsed">
+          <StackPanel Name="PowerSection" Visibility="Visible">
             <TextBlock Text="Power" FontSize="11" Foreground="#FF6B8CB0"
                        FontWeight="SemiBold" Margin="0,4,0,6"/>
             <WrapPanel>
               <Button Name="BtnPowerRestart" Content="Restart" Style="{StaticResource PrimaryBtn}"
-                      MinHeight="34" MinWidth="140" Margin="0,0,8,8"/>
+                      MinHeight="34" MinWidth="140" Margin="0,0,8,8" IsEnabled="False"/>
               <Button Name="BtnShutdown" Content="Shutdown" Style="{StaticResource PrimaryBtn}"
                       MinHeight="34" MinWidth="140" Margin="0,0,8,8"
-                      BorderBrush="#FFEF5350"/>
+                      BorderBrush="#FFEF5350" IsEnabled="False"/>
               <Button Name="BtnBios" Content="BIOS" Style="{StaticResource PrimaryBtn}"
-                      MinHeight="34" MinWidth="140" Margin="0,0,8,8"/>
+                      MinHeight="34" MinWidth="140" Margin="0,0,8,8" IsEnabled="False"/>
             </WrapPanel>
           </StackPanel>
           <TextBlock Text="Logs" FontSize="11" Foreground="#FF6B8CB0"
@@ -3902,24 +3902,28 @@ function Show-FbImWindow {
                 $btnSeal.BorderBrush = $bc.ConvertFromString('#FFEF5350')
             }
         }
-        $showShutdown = $true
+        # Power row stays visible from open. Enable after status load; when
+        # hosted in the splash, only enable after seal (same click gate).
+        $powerReady = $true
         try {
             if ($script:FbImEmbedHosted) {
-                $showShutdown = [bool]$st.Sealed
+                $powerReady = [bool]$st.Sealed
             }
-        } catch { $showShutdown = -not [bool]$script:FbImEmbedHosted }
+        } catch { $powerReady = -not [bool]$script:FbImEmbedHosted }
+        if ($powerSection) { $powerSection.Visibility = 'Visible' }
         if ($btnShutdown) {
-            $btnShutdown.Visibility = $(if ($showShutdown) { 'Visible' } else { 'Collapsed' })
+            $btnShutdown.Visibility = 'Visible'
+            $btnShutdown.IsEnabled = [bool]$powerReady
         }
         if ($btnPowerRestart) {
-            $btnPowerRestart.Visibility = $(if ($showShutdown) { 'Visible' } else { 'Collapsed' })
+            $btnPowerRestart.Visibility = 'Visible'
+            $btnPowerRestart.IsEnabled = [bool]$powerReady
         }
         if ($btnBios) {
-            $btnBios.Visibility = $(if ($showShutdown) { 'Visible' } else { 'Collapsed' })
+            $btnBios.Visibility = 'Visible'
+            $btnBios.IsEnabled = [bool]$powerReady
         }
-        if ($powerSection) {
-            $powerSection.Visibility = $(if ($showShutdown) { 'Visible' } else { 'Collapsed' })
-        }
+        $script:FbImPowerReady = [bool]$powerReady
         $hwFailed = $false
         $hwPassed = $false
         try { if ($st.PSObject.Properties.Name -contains 'HardwareFailed') { $hwFailed = [bool]$st.HardwareFailed } } catch {}
@@ -4002,6 +4006,15 @@ function Show-FbImWindow {
                 if ($actionMessage) {
                     $actionMessage.Foreground = $bc.ConvertFromString('#FFEF5350')
                     $actionMessage.Text = ('Status check failed: {0}' -f $errText)
+                }
+                # Standalone: still unlock power after a failed probe so Restart /
+                # Shutdown / BIOS are not stuck disabled behind the load gate.
+                if (-not $script:FbImEmbedHosted) {
+                    $script:FbImPowerReady = $true
+                    foreach ($pwrBtn in @($btnPowerRestart, $btnShutdown, $btnBios)) {
+                        if ($pwrBtn) { $pwrBtn.IsEnabled = $true }
+                    }
+                    if ($powerSection) { $powerSection.Visibility = 'Visible' }
                 }
             } catch {}
         } finally {
@@ -4444,6 +4457,7 @@ function Show-FbImWindow {
             try {
                 if ($script:FbImClearStaleBusy) { & $script:FbImClearStaleBusy }
                 if ($script:FbImBusy) { return }
+                if (-not $script:FbImPowerReady) { return }
                 if ($script:FbImEmbedHosted -and -not (Test-Path -LiteralPath $SealedMarker)) { return }
                 & $showFbImBusy 'Please wait - shutting down...' 'SHUTDOWN'
                 $actionMessage.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FF22D3EE')
@@ -4464,6 +4478,7 @@ function Show-FbImWindow {
             try {
                 if ($script:FbImClearStaleBusy) { & $script:FbImClearStaleBusy }
                 if ($script:FbImBusy) { return }
+                if (-not $script:FbImPowerReady) { return }
                 if ($script:FbImEmbedHosted -and -not (Test-Path -LiteralPath $SealedMarker)) { return }
                 & $showFbImBusy 'Please wait - restarting...' 'RESTART'
                 $actionMessage.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FF22D3EE')
@@ -4509,6 +4524,7 @@ function Show-FbImWindow {
             try {
                 if ($script:FbImClearStaleBusy) { & $script:FbImClearStaleBusy }
                 if ($script:FbImBusy) { return }
+                if (-not $script:FbImPowerReady) { return }
                 if ($script:FbImEmbedHosted -and -not (Test-Path -LiteralPath $SealedMarker)) { return }
                 & $showFbImBusy 'Please wait - restarting to BIOS...' 'BIOS'
                 $actionMessage.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FF22D3EE')
@@ -4651,14 +4667,20 @@ function Show-FbImWindow {
     }
 
     $startUi = {
-        $afterOpen = $null
-        if ($FocusAction -eq 'Updates' -or $FocusAction -eq 'Dump') {
-            $afterOpen = {
-        if ($FocusAction -eq 'Updates' -and $btnRestart) {
-            $btnRestart.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
-        } elseif ($FocusAction -eq 'Dump' -and $btnCollect) {
-            $btnCollect.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
-        }
+        $script:FbImPowerReady = $false
+        try {
+            if ($powerSection) { $powerSection.Visibility = 'Visible' }
+            foreach ($pwrBtn in @($btnPowerRestart, $btnShutdown, $btnBios)) {
+                if ($pwrBtn) { $pwrBtn.IsEnabled = $false }
+            }
+        } catch {}
+        try { & $showFbImBusy 'Reading device status...' 'LOADING' } catch {}
+        $afterOpen = {
+            try { if ($script:FbImHideBusy) { & $script:FbImHideBusy } else { & $hideFbImBusy } } catch {}
+            if ($FocusAction -eq 'Updates' -and $btnRestart) {
+                $btnRestart.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+            } elseif ($FocusAction -eq 'Dump' -and $btnCollect) {
+                $btnCollect.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
             }
         }
         [void](& $runStatus $afterOpen)

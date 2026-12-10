@@ -9687,8 +9687,18 @@ function Invoke-FbCbsCleanup {
 
     & $writeStep ("Starting CBS cleanup (Context={0})." -f $Context)
 
-    try { Set-FbDashboardLatchDiag -Stage 'cbs-cleanup' -Phase 'Waiting' -Message ('CBS cleanup pre-pass: DISM /startcomponentcleanup running...') } catch {
-        try { Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is cleaning update files (DISM). Hardware checks start after this.' } catch {}
+    $cbsUi = 'Waiting'
+    try {
+        if ($script:FbCbsSettleUiPhase -eq 'Sealing') { $cbsUi = 'Sealing' }
+    } catch { $cbsUi = 'Waiting' }
+    try { Set-FbDashboardLatchDiag -Stage 'cbs-cleanup' -Phase $cbsUi -Message ('CBS cleanup pre-pass: DISM /startcomponentcleanup running...') } catch {
+        try {
+            if ($cbsUi -eq 'Sealing') {
+                Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Windows is cleaning update files.'
+            } else {
+                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is cleaning update files (DISM). Hardware checks start after this.'
+            }
+        } catch {}
     }
 
     $dismExe = Join-Path $env:WINDIR 'System32\Dism.exe'
@@ -9712,8 +9722,14 @@ function Invoke-FbCbsCleanup {
         }
     } catch {}
 
-    try { Set-FbDashboardLatchDiag -Stage 'cbs-cleanup' -Phase 'Waiting' -Message ('CBS cleanup pre-pass: sfc /scannow running...') } catch {
-        try { Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is verifying system files (SFC). Hardware checks start after this.' } catch {}
+    try { Set-FbDashboardLatchDiag -Stage 'cbs-cleanup' -Phase $cbsUi -Message ('CBS cleanup pre-pass: sfc /scannow running...') } catch {
+        try {
+            if ($cbsUi -eq 'Sealing') {
+                Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Windows is verifying system files.'
+            } else {
+                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is verifying system files (SFC). Hardware checks start after this.'
+            }
+        } catch {}
     }
     $sfcExe = Join-Path $env:WINDIR 'System32\sfc.exe'
     if (-not (Test-Path -LiteralPath $sfcExe)) { $sfcExe = 'sfc.exe' }
@@ -9735,8 +9751,14 @@ function Invoke-FbCbsCleanup {
         }
     } catch {}
 
-    try { Set-FbDashboardLatchDiag -Stage 'cbs-cleanup' -Phase 'Waiting' -Message ('CBS cleanup pre-pass: Get-WindowsUpdateLog (forces CBS pending re-eval)...') } catch {
-        try { Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is finishing update bookkeeping. Hardware checks start after this.' } catch {}
+    try { Set-FbDashboardLatchDiag -Stage 'cbs-cleanup' -Phase $cbsUi -Message ('CBS cleanup pre-pass: Get-WindowsUpdateLog (forces CBS pending re-eval)...') } catch {
+        try {
+            if ($cbsUi -eq 'Sealing') {
+                Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Windows is finishing update bookkeeping.'
+            } else {
+                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is finishing update bookkeeping. Hardware checks start after this.'
+            }
+        } catch {}
     }
     try {
         if (Get-Command -Name 'Get-WindowsUpdateLog' -ErrorAction SilentlyContinue) {
@@ -9957,6 +9979,10 @@ function Wait-FbPendingRebootCleared {
         [int]$RequiredCleanProbes  = 2,   # 2258: reduced from 3 (saves 20s+ minimum CBS settle wait)
         [int]$ProbeIntervalSeconds = 5,   # 2258: reduced from 10s
         [string]$Context           = 'STAGE 2 pre-sysprep',
+        # Splash phase while settling. STAGE 2 after YouTube/Settings uses
+        # Sealing so update cards and STATUS=Waiting do not come back.
+        [ValidateSet('Waiting', 'Sealing')]
+        [string]$UiPhase           = 'Waiting',
         # 2026.05.13.2200-fullscope-multipass-progress: when $true,
         # call Invoke-FbCbsCleanup (DISM /startcomponentcleanup +
         # sfc /scannow + Get-WindowsUpdateLog) BEFORE the first
@@ -10042,11 +10068,18 @@ function Wait-FbPendingRebootCleared {
         }
     }
 
+    $script:FbCbsSettleUiPhase = $UiPhase
+    $settlePhase = if ($UiPhase -eq 'Sealing') { 'Sealing' } else { 'Waiting' }
+    $settleMsg = if ($UiPhase -eq 'Sealing') {
+        ("Sealing. Waiting for Windows ({0}). {1}s / {2}s." -f $Context, $waited, $MaxWaitSeconds)
+    } else {
+        ("Waiting for Windows to settle ({0}). {1}s / {2}s. Hardware checks start next." -f $Context, $waited, $MaxWaitSeconds)
+    }
     try {
-        Set-FbDashboardLatchDiag -Stage 'pre-sysprep-settle' -Phase 'Waiting' -Message ("STAGE 2: waiting for CBS to release pending-reboot signal (0/{0} clean probes; {1}s elapsed / {2}s budget)" -f $RequiredCleanProbes, $waited, $MaxWaitSeconds)
+        Set-FbDashboardLatchDiag -Stage 'pre-sysprep-settle' -Phase $settlePhase -Message ("STAGE 2: waiting for CBS to release pending-reboot signal (0/{0} clean probes; {1}s elapsed / {2}s budget)" -f $RequiredCleanProbes, $waited, $MaxWaitSeconds)
     } catch {}
-    try { Set-UiPhase -Phase 'Waiting' -Message ("Waiting for Windows to settle ({0}). {1}s / {2}s. Hardware checks start next." -f $Context, $waited, $MaxWaitSeconds) } catch {}
-    try { Update-FbHeartbeat -Phase 'Waiting' } catch {}
+    try { Set-UiPhase -Phase $settlePhase -Message $settleMsg } catch {}
+    try { Update-FbHeartbeat -Phase $settlePhase } catch {}
 
     while ($waited -lt $MaxWaitSeconds) {
         $probeNow = $false
@@ -10067,9 +10100,14 @@ function Wait-FbPendingRebootCleared {
             $consecutiveClean = 0
         }
         $probeMsg = ("STAGE 2: pre-sysprep CBS-settle - probe at {0}s reports OSPendingReboot={1}; clean streak={2}/{3}; budget {0}s/{4}s" -f $waited, $probeNow, $consecutiveClean, $RequiredCleanProbes, $MaxWaitSeconds)
-        try { Set-FbDashboardLatchDiag -Stage 'pre-sysprep-settle' -Phase 'Waiting' -Message $probeMsg } catch {}
-        try { Set-UiPhase -Phase 'Waiting' -Message ("Waiting for Windows to settle ({0}). {1}s / {2}s. Hardware checks start next." -f $Context, $waited, $MaxWaitSeconds) } catch {}
-        try { Update-FbHeartbeat -Phase 'Waiting' } catch {}
+        $tickMsg = if ($UiPhase -eq 'Sealing') {
+            ("Sealing. Waiting for Windows ({0}). {1}s / {2}s." -f $Context, $waited, $MaxWaitSeconds)
+        } else {
+            ("Waiting for Windows to settle ({0}). {1}s / {2}s. Hardware checks start next." -f $Context, $waited, $MaxWaitSeconds)
+        }
+        try { Set-FbDashboardLatchDiag -Stage 'pre-sysprep-settle' -Phase $settlePhase -Message $probeMsg } catch {}
+        try { Set-UiPhase -Phase $settlePhase -Message $tickMsg } catch {}
+        try { Update-FbHeartbeat -Phase $settlePhase } catch {}
         try { Write-FbLog $probeMsg 'INFO' } catch {}
 
         if ($consecutiveClean -ge $RequiredCleanProbes) {
@@ -12685,6 +12723,22 @@ function Invoke-SysprepToOobe {
     }
 
     $sysprepExe = Join-Path $env:WINDIR 'System32\Sysprep\Sysprep.exe'
+    # Audit logon / strip-reseal can leave a System Preparation Tool GUI open.
+    # A second /quiet launch then shows "already running" until that dialog is closed.
+    try {
+        $staleSysprep = @(Get-Process -Name 'sysprep' -ErrorAction SilentlyContinue)
+        if ($staleSysprep.Count -gt 0) {
+            Write-FbLog ("Stopping {0} leftover sysprep process(es) before /oobe launch." -f $staleSysprep.Count) 'WARN'
+            foreach ($sp in $staleSysprep) {
+                try { Stop-Process -Id $sp.Id -Force -ErrorAction Stop } catch {
+                    Write-FbLog ("Could not stop sysprep PID {0}: {1}" -f $sp.Id, $_.Exception.Message) 'WARN'
+                }
+            }
+            Start-Sleep -Seconds 2
+        }
+    } catch {
+        Write-FbLog ("Leftover sysprep probe threw: {0}" -f $_.Exception.Message) 'WARN'
+    }
     if (-not (Test-Path $sysprepExe)) {
         Write-FbLog "Sysprep executable not found: $sysprepExe" 'ERROR'
         if ($currentSysprepRetry -ge $script:MaxSysprepRetries) {
@@ -16007,7 +16061,7 @@ function Invoke-FbOobeHandoff {
             # 2026.05.13.2213-tier-watchdog-and-diag-parsefix Fix 6:
             # opt into adaptive budget (180s/360s/600s by attempt).
             # See Wait-FbPendingRebootCleared .NOTES for rationale.
-            $cbsSettled = Wait-FbPendingRebootCleared -Context 'STAGE 2 Invoke-FbOobeHandoff' -AdaptiveBudget $true
+            $cbsSettled = Wait-FbPendingRebootCleared -Context 'STAGE 2 Invoke-FbOobeHandoff' -AdaptiveBudget $true -UiPhase Sealing
         } catch {
             Write-FbLog ("OOBE handoff (STAGE 2): Wait-FbPendingRebootCleared threw: {0}; treating as 'did not settle' and routing to plain shutdown for another reboot attempt." -f $_.Exception.Message) 'WARN'
             $cbsSettled = $false

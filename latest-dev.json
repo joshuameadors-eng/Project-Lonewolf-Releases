@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.1.0",
-    "payloadVersion":  "7.1.4",
+    "launcherVersion":  "7.1.1",
+    "payloadVersion":  "7.1.11",
     "channel":  "dev",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,8 +35,8 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/dev/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/dev/latest-dev.json"
              },
-    "portableSha256":  "23c9786ec24fcaf44df9a684ee3fa830483c0c3e70aee2fe5c838abc26bb6b20",
-    "portableSize":  73317909,
+    "portableSha256":  "a106971684135aaf666ca1be766a1fb1654a34e32f908ea642c9f6583ad7d495",
+    "portableSize":  73324168,
     "changelog":  [
                       {
                           "version":  "7.1.0",

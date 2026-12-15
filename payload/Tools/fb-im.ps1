@@ -142,7 +142,7 @@ if ($LaunchHost -and -not $Library) {
 # Windows PowerShell 5.1 (ErrorActionPreference is optimized).
 Set-Variable -Name ErrorActionPreference -Value SilentlyContinue -Scope Script
 
-$FbImVersion = '2.0.46'
+$FbImVersion = '2.0.49'
 
 function Initialize-FbImWpf {
     # Must run BEFORE Show-FbImWindow is invoked. Parameter binding resolves
@@ -530,10 +530,20 @@ function Get-FbAutostartValues {
     return $hits
 }
 
+function Test-FbImPathUnderLogs {
+    param([string]$FullPath = '')
+    if ([string]::IsNullOrWhiteSpace($FullPath)) { return $false }
+    # Logs under Setup or ProgramData are allowed to remain. Never treat them
+    # as leftover setup scripts (GYMWTQ3 / operator reports).
+    return [bool]($FullPath -match '(?i)\\FirstBase\\Logs(\\|$)')
+}
+
 function Get-FbExecutableResidue {
     # KEEP IN SYNC: Invoke-FbImSealToOobe ProgramData cleanup + seal_command.txt
     # executable-residue search. Leftover elevated scripts under Setup OR
     # ProgramData must force NOT READY (green READY is not crypto-proof).
+    # Logs folders are excluded. Filter by Extension (do not use -Include;
+    # PS 5.1 -Include with -Recurse can return every file).
     $hits = @()
     $exts = @('.ps1', '.cmd', '.bat', '.vbs', '.exe')
     $scanRoots = @()
@@ -541,14 +551,16 @@ function Get-FbExecutableResidue {
     if (Test-Path -LiteralPath $FbPd) { $scanRoots += $FbPd }
     foreach ($root in $scanRoots) {
         try {
-            $files = Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue
-        foreach ($f in $files) {
-                if ($root -eq $FbRoot -and ($f.FullName -like ($FbLogDir + '\*'))) { continue }
-                if ($exts -contains $f.Extension.ToLower()) {
-                $hits += $f.FullName
+            $files = Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue
+            foreach ($f in $files) {
+                if (-not $f) { continue }
+                if (Test-FbImPathUnderLogs -FullPath $f.FullName) { continue }
+                $ext = ''
+                try { $ext = [string]$f.Extension.ToLowerInvariant() } catch { $ext = '' }
+                if ([string]::IsNullOrWhiteSpace($ext)) { continue }
+                if ($exts -contains $ext) { $hits += $f.FullName }
             }
-        }
-    } catch {}
+        } catch {}
     }
     return $hits
 }
@@ -1124,18 +1136,25 @@ function Get-FbImDeviceStatus {
     if ($wuPhaseIncomplete -and (-not $techStopped) -and (-not $loopProc) -and (-not $stuckCompleteNoGate) -and (-not $actuallyInstalling)) {
         & $addIssue 'Windows updates are not finished' 'fail'
     }
-    if ($scriptsPresent -and (-not $sealed)) {
-        & $addIssue 'Setup files are still on this PC' 'fail'
+    # During Audit the FirstBase scripts/tasks are expected. Only flag them as
+    # leftovers once Audit is over (or after seal). Logs are never leftovers.
+    if ($scriptsPresent -and (-not $sealed) -and (-not $audit)) {
+        if ($residue.Count -gt 0 -or $setupPresent -or $loopScriptPresent -or $enginePresent) {
+            & $addIssue 'Setup scripts are still on this PC' 'fail'
+        }
+        if ($tasks.Count -gt 0) { & $addIssue 'Old setup tasks are still on this PC' 'fail' }
+        if ($autostart.Count -gt 0) { & $addIssue 'Old startup items are still on this PC' 'fail' }
     }
     if ($audit) {
         & $addIssue 'This PC is still in setup' 'fail'
     }
     if ($sealed) {
         if (-not $pipeline) { & $addIssue 'Seal did not finish' 'fail' }
-        if ($tasks.Count -gt 0) { & $addIssue 'Old setup tasks are still on this PC' 'warn' }
-        if ($autostart.Count -gt 0) { & $addIssue 'Old startup items are still on this PC' 'warn' }
-        if ($residue.Count -gt 0) { & $addIssue 'Setup files are still on this PC' 'fail' }
-        if ($setupPresent) { & $addIssue 'Setup leftovers are still on this PC' 'fail' }
+        if ($tasks.Count -gt 0) { & $addIssue 'Old setup tasks are still on this PC' 'fail' }
+        if ($autostart.Count -gt 0) { & $addIssue 'Old startup items are still on this PC' 'fail' }
+        if ($residue.Count -gt 0) { & $addIssue 'Setup scripts are still on this PC' 'fail' }
+        if ($setupPresent) { & $addIssue 'SetupComplete.cmd is still on this PC' 'fail' }
+        if ($loopScriptPresent -or $enginePresent) { & $addIssue 'Setup scripts are still on this PC' 'fail' }
     }
     if ($suppress -and -not $sealed) {
         & $addIssue 'The finish step did not complete' 'warn'
@@ -1881,6 +1900,48 @@ function Invoke-FbImImmediatePower {
     $shutArgs = @()
     $okMsg = 'Shutting down.'
     if ($Kind -eq 'Firmware') {
+        # Arm OsIndications so /fw (or a later armed /r) opens firmware setup.
+        # Do not fall back to a normal Windows restart from this helper.
+        try {
+            if (-not ([System.Management.Automation.PSTypeName]'FbImEfiBoot').Type) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FbImEfiBoot {
+    const uint SE_PRIVILEGE_ENABLED = 0x2;
+    const uint TOKEN_ADJUST_PRIVILEGES = 0x20;
+    const uint TOKEN_QUERY = 0x8;
+    [StructLayout(LayoutKind.Sequential)] struct LUID { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct LA { public LUID Luid; public uint Attr; }
+    [StructLayout(LayoutKind.Sequential)] struct TP { public uint Count; public LA Priv; }
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string sys, string name, out LUID luid);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool dis, ref TP tp, uint len, IntPtr prev, IntPtr ret);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern bool SetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern uint GetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    public static bool Arm() {
+        IntPtr tok;
+        if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out tok)) return false;
+        LUID luid;
+        if (!LookupPrivilegeValue(null, "SeSystemEnvironmentPrivilege", out luid)) return false;
+        TP tp = new TP();
+        tp.Count = 1;
+        tp.Priv.Luid = luid;
+        tp.Priv.Attr = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+        byte[] cur = new byte[8];
+        uint n = GetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+        if (n == 0) { for (int i = 0; i < 8; i++) cur[i] = 0; }
+        cur[0] = (byte)(cur[0] | 0x01);
+        return SetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+    }
+}
+'@
+            }
+            [void][FbImEfiBoot]::Arm()
+        } catch {}
         $shutArgs = @('/r', '/fw', '/f', '/t', '0')
         $okMsg = 'Restarting to firmware.'
     } elseif ($Kind -eq 'Restart') {
@@ -2935,7 +2996,7 @@ function Invoke-FbImSealToOobe {
         Start-Process -FilePath 'net.exe' -ArgumentList @('user', 'Administrator', '/active:no') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue | Out-Null
     } catch {}
 
-    # STAGE 2 leftover backstop (Temp reaper + specialize SetupComplete). Arm before sysprep.
+    # STAGE 2 leftover backstop (Temp reaper + FbShipReaper ONSTART). Arm before sysprep.
     if (Get-Command -Name Register-FbFinalShipReaper -ErrorAction SilentlyContinue) {
         try { Register-FbFinalShipReaper } catch {}
     }
@@ -4529,7 +4590,7 @@ function Show-FbImWindow {
                 & $showFbImBusy 'Please wait - restarting to BIOS...' 'BIOS'
                 $actionMessage.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FF22D3EE')
                 $actionMessage.Text = 'Please wait - restarting to firmware...'
-                Invoke-FbImDeferredImmediatePower -Kind 'Firmware' -FallbackKind 'restart' -BusyFailText 'BIOS restart did not start. The overlay will close.'
+                Invoke-FbImDeferredImmediatePower -Kind 'Firmware' -FallbackKind '' -BusyFailText 'Firmware setup did not start. Shut down and use the firmware key at power-on.'
             } catch {
                 try {
                     & $hideFbImBusy

@@ -32,6 +32,8 @@ param(
 
 Set-StrictMode -Off
 $ErrorActionPreference = 'SilentlyContinue'
+try { $ConfirmPreference = 'None' } catch {}
+try { $ProgressPreference = 'SilentlyContinue' } catch {}
 $script:FbDumpUi = $false
 try {
     if (-not $NoPrompt -and [Console]::WindowWidth -gt 0) { $script:FbDumpUi = $true }
@@ -40,23 +42,12 @@ try {
 # call Console.SetCursorPosition unless FbDumpUi is true.
 
 function Wait-FbDumpExitPrompt {
-    if ($NoPrompt) { return }
-    try {
-        Write-Host ''
-        Write-Host "  $($script:DIM)Press any key to exit...$($script:RESET)"
-    } catch {
-        Write-Host ''
-        Write-Host '  Press Enter to exit...'
-    }
-    try   { $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown') }
-    catch { try { Read-Host '  Press Enter to exit' | Out-Null } catch {} }
+    # No interactive exit prompt (auto-continue / auto-close).
+    return
 }
 
 function Exit-FbDump {
     param([int]$Code = 0)
-    if (-not $NoPrompt) {
-        try { Read-Host '  Press Enter to exit' | Out-Null } catch {}
-    }
     exit $Code
 }
 
@@ -105,29 +96,22 @@ $script:SpinChars      = [char[]]@('|', '/', '-', '\')
 # =============================================================================
 
 function Build-Bar {
-    <# Returns a $Width-char progress bar string, e.g. "=======>            " #>
-    param([int]$Pct, [int]$Width = 20)
+    <# Simple hash bar, e.g. "####......" #>
+    param([int]$Pct, [int]$Width = 16)
     $Pct  = [Math]::Max(0, [Math]::Min(100, $Pct))
     $fill = [int]([Math]::Round(($Pct / 100.0) * $Width))
-    if ($Pct -ge 100) { return '=' * $Width }
-    if ($fill -le 0)  { return ' ' * $Width }
-    return ('=' * ($fill - 1)) + '>' + (' ' * ($Width - $fill))
+    return (('#' * $fill) + ('.' * ($Width - $fill)))
 }
 
 function Update-ProgressBar {
-    <#
-    Overwrites the fixed progress-bar row then restores the cursor.
-    Rendered form:  Progress  [=========>          ]  45%   (5 / 14 phases)
-    #>
+    <# Progress  ####........  40%  (5/14) #>
     param([int]$Current)
     if (-not $script:FbDumpUi) { return }
     $tot  = $script:TotalPhases
     $pct  = if ($tot -gt 0) { [int](($Current / $tot) * 100) } else { 0 }
     $bar  = Build-Bar -Pct $pct
     $pctLabel = if ($pct -ge 100) { "$($script:GREEN)Done$($script:RESET)" } else { "${pct}%" }
-    $line = "  $($script:CYAN)Progress$($script:RESET)  " +
-            "[$($script:GREEN)${bar}$($script:RESET)]" +
-            "  ${pctLabel}   ($Current / $tot phases)"
+    $line = "  Progress  $($script:GREEN)${bar}$($script:RESET)  ${pctLabel}  ($Current/$tot)"
 
     $st = [System.Console]::CursorTop
     $sl = [System.Console]::CursorLeft
@@ -137,30 +121,24 @@ function Update-ProgressBar {
 }
 
 function Show-PhaseLabel {
-    <#
-    Overwrites the fixed phase-label row with a spinner/status indicator.
-    Rendered form:  [3/14]  /  Copying Windows Panther logs...
-    #>
+    <# [3/14]  ...  Copying Windows Panther logs #>
     param(
         [int]    $Idx,
         [string] $Label,
-        [string] $Spin  = '|',
+        [string] $Spin  = '...',
         [switch] $Done,
         [switch] $Warn
     )
     if (-not $script:FbDumpUi) { return }
-    $icon = if    ($Done) { "$($script:GREEN)OK$($script:RESET)" }
-            elseif ($Warn) { "$($script:YELLOW)!!$($script:RESET)" }
-            else           { "$($script:CYAN)${Spin}$($script:RESET) " }
+    $icon = if    ($Done) { "$($script:GREEN)ok$($script:RESET)" }
+            elseif ($Warn) { "$($script:YELLOW)--$($script:RESET)" }
+            else           { "$($script:DIM)...$($script:RESET)" }
     [System.Console]::SetCursorPosition(0, $script:PhaseRow)
     Write-Host "  [$Idx/$($script:TotalPhases)]  ${icon}  ${Label}$($script:EL)" -NoNewline
 }
 
 function Update-SubProgress {
-    <#
-    Overwrites the fixed sub-progress row.
-    Rendered form:  [2] ProgramData  [======>             ]  38%  (14.2 MB / 37.8 MB)
-    #>
+    <# [2] ProgramData  ####....  38% #>
     param(
         [int]    $Idx,
         [string] $Label,
@@ -169,12 +147,8 @@ function Update-SubProgress {
         [double] $TotalMB = 0
     )
     if (-not $script:FbDumpUi) { return }
-    $bar   = Build-Bar -Pct $Pct
-    $mbStr = if ($TotalMB -gt 0) {
-        "  ($([Math]::Round($DoneMB, 1)) MB / $([Math]::Round($TotalMB, 1)) MB)"
-    } else { '' }
-    $line = "  [$Idx] $($script:DIM)${Label}$($script:RESET)  " +
-            "[$($script:CYAN)${bar}$($script:RESET)]  ${Pct}%${mbStr}"
+    $bar = Build-Bar -Pct $Pct -Width 12
+    $line = "  [$Idx] $($script:DIM)${Label}$($script:RESET)  $($script:CYAN)${bar}$($script:RESET)  ${Pct}%"
     [System.Console]::SetCursorPosition(0, $script:SubRow)
     Write-Host "${line}$($script:EL)" -NoNewline
 }
@@ -186,13 +160,11 @@ function Clear-SubProgress {
 }
 
 function Start-PhaseSpin {
-    <# Brief cosmetic pre-spin before synchronous work begins. #>
-    param([int]$Idx, [string]$Label, [int]$Frames = 4)
+    <# Brief Loading... pulse before synchronous work. #>
+    param([int]$Idx, [string]$Label, [int]$Frames = 2)
     if (-not $script:FbDumpUi) { return }
-    for ($i = 0; $i -lt $Frames; $i++) {
-        Show-PhaseLabel -Idx $Idx -Label $Label -Spin ($script:SpinChars[$i % 4])
-        Start-Sleep -Milliseconds 80
-    }
+    Show-PhaseLabel -Idx $Idx -Label $Label
+    Start-Sleep -Milliseconds 40
 }
 
 function Invoke-RobocopyPhase {
@@ -297,18 +269,18 @@ function Invoke-RobocopyPhase {
 }
 
 function Write-FBHeader {
-    <# Clears the console and draws the ASCII art branding (11 output lines). #>
+    <# Clears the console and draws logo (left) + ASCII wordmark (right). #>
     if (-not $script:FbDumpUi) { return }
     try { [System.Console]::Clear() } catch { return }
     Write-Host ''
-    Write-Host '    ______  _              _   ____'
-    Write-Host '   |  ____||_|           | | |  _ \'
-    Write-Host '   | |__    _  _ __  ___ | |_| |_) | __ _  ___  ___'
-    Write-Host "   |  __|  | || '__|/ __|| __|  _ < / _`` |/ __|/ _ \"
-    Write-Host '   | |     | || |   \__ \| |_| |_) | (_| |\__ \  __/'
-    Write-Host '   |_|     |_||_|   |___/ \__|____/ \__,_||___/\___|'
+    Write-Host ("  {0}    __/{1}\     {0}______ _         _   ____{1}" -f $script:RED, $script:RESET)
+    Write-Host ("  {0}   / /  \{1}\    {0}|  ____(_)       | | |  _ \{1}" -f $script:RED, $script:RESET)
+    Write-Host ("  {0}  / / /\ \   {1}| |__   _ _ __ ___| |_| |_) | __ _ ___ ___" -f $script:RED, $script:RESET)
+    Write-Host ("  {0}  \ \/  / /  {1}|  __| | | '__/ __| __|  _ < / _`` / __/ _ \" -f $script:RED, $script:RESET)
+    Write-Host ("  {0}   \ \__/ /   {1}| |    | | |  \__ \ |_| |_) | (_| \__ \  __/" -f $script:RED, $script:RESET)
+    Write-Host ("  {0}    \____/    {1}|_|    |_|_|  |___/\__|____/ \__,_|___/\___|" -f $script:RED, $script:RESET)
     Write-Host ''
-    Write-Host "   $($script:RED)For Internal Use Only$($script:RESET)"
+    Write-Host ("  {0}For Internal Use Only{1}" -f $script:DIM, $script:RESET)
     Write-Host ''
 }
 
@@ -979,13 +951,11 @@ Write-Host "  $($script:GREEN)All $($script:TotalPhases) phases complete.$($scri
 Write-Host ''
 Write-Host "  $($script:DIM)============================================================$($script:RESET)"
 Write-Host ''
-$issueDesc = ''
+# Never block on console input; empty notes are fine.
+$issueDesc = [string]$IssueDescription
+if ([string]::IsNullOrWhiteSpace($issueDesc)) { $issueDesc = 'No description provided' }
 if ($NoPrompt) {
-    $issueDesc = [string]$IssueDescription
-    if ([string]::IsNullOrWhiteSpace($issueDesc)) { $issueDesc = 'No description provided' }
     Write-Host "  $($script:DIM)Issue notes supplied by caller (no prompt).$($script:RESET)"
-} else {
-    $issueDesc = Read-Host '  Describe the issue (press Enter when done)'
 }
 Write-Host ''
 

@@ -20,12 +20,12 @@ param(
     # 5.0.41 (2382): once the tracked window stops qualifying as live, wait this long for a qualifying
     # live+visible+uncloaked Settings window to reappear (re-host) before concluding the operator closed it.
     [int]$WindowCloseGraceSec = 6,
-# Hardware-gate PASS: private YouTube window; close -> caller seals then sysprep /oobe /reboot.
-# Walk-away close-timeout must NOT seal or power off. FAIL keeps Settings (default).
-# PASS also drops default-render volume to 20% for the video, then restores (Fail/Settings is untouched).
+# Hardware-gate PASS/FAIL: private YouTube window. PASS close -> caller seals then sysprep /oobe /reboot.
+# Walk-away close-timeout must NOT seal or power off. FAIL video is informational; caller owns seal hold.
+# PASS also drops default-render volume to 20% for the video, then restores (Settings path is untouched).
 # If Edge is missing, install it from the payload MSI (or download) and open YouTube — do not fall back to Settings.
     [switch]$YouTubePass,
-    [string]$YouTubeUrl = 'https://www.youtube.com/watch?v=Z0xDBI5aVFo'
+    [string]$YouTubeUrl = 'https://www.youtube.com/watch?v=2TcTc4YmS9c'
 )
 
 Set-StrictMode -Version Latest
@@ -466,8 +466,9 @@ function Wait-FbManualInteractiveExplorer {
     return $false
 }
 
-# Stable default used by the hardware-gate PASS path (video id resolved into local embed host).
-$script:FbHardwareGateYoutubeUrl = 'https://www.youtube.com/embed/Z0xDBI5aVFo?autoplay=1'
+# Stable defaults (video id resolved into local embed host).
+$script:FbHardwareGateYoutubeUrl = 'https://www.youtube.com/embed/2TcTc4YmS9c?autoplay=1'
+$script:FbHardwareGateYoutubeFailUrl = 'https://www.youtube.com/embed/gX3Vv_97vzI?autoplay=1'
 $script:FbHardwareGateBrowserProfile = Join-Path $env:TEMP 'FirstBaseHwGateBrowser'
 $script:FbYoutubeGatePauseAfterSec = 240
 
@@ -478,7 +479,7 @@ function Get-FbYoutubeVideoId {
     if ($u -match 'youtu\.be/([A-Za-z0-9_-]{6,})') { return $Matches[1] }
     if ($u -match '[?&]v=([A-Za-z0-9_-]{6,})') { return $Matches[1] }
     if ($u -match 'youtube\.com/shorts/([A-Za-z0-9_-]{6,})') { return $Matches[1] }
-    return 'Z0xDBI5aVFo'
+    return '2TcTc4YmS9c'
 }
 
 function Get-FbYoutubeGatePlayerHtml {
@@ -487,7 +488,7 @@ function Get-FbYoutubeGatePlayerHtml {
         [int]$PauseAfterSec = 240
     )
     $id = ($VideoId -replace '[^A-Za-z0-9_-]', '')
-    if ([string]::IsNullOrWhiteSpace($id)) { $id = 'Z0xDBI5aVFo' }
+    if ([string]::IsNullOrWhiteSpace($id)) { $id = '2TcTc4YmS9c' }
     $pauseMs = [Math]::Max(1000, $PauseAfterSec * 1000)
     # Single-purpose player page: embed only (no watch chrome), loop until pause, then hold.
     return @"

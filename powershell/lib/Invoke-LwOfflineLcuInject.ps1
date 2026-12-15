@@ -841,6 +841,8 @@ function Invoke-LwOfflineLcuInject {
 
 function Copy-LwInstallSwmSetToVolume {
     # Replace sources\install*.swm on an existing stick. Does not partition or touch boot.wim.
+    # FAT32 USB + AV/indexer often share-lock installN.swm. Hard Remove-Item fails; rename-aside
+    # then robocopy overwrite (with retries) matches the Full Rebuild wim-presplit path.
     param(
         [Parameter(Mandatory)][string] $SetDir,
         [Parameter(Mandatory)][string] $VolumeRoot,
@@ -855,28 +857,58 @@ function Copy-LwInstallSwmSetToVolume {
     if (-not (Test-Path -LiteralPath $swm)) { throw "install.swm missing under $SetDir" }
     $destSources = Join-Path $VolumeRoot.TrimEnd('\') 'sources'
     if (-not (Test-Path -LiteralPath $destSources)) { throw "Stick sources folder missing: $destSources" }
-    Get-ChildItem -LiteralPath $destSources -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^(?i)install(\d+)?\.(swm|wim|esd)$' } |
-        Remove-Item -Force -ErrorAction Stop
+
+    $imgRe = '^(?i)install(\d+)?\.(swm|wim|esd)$'
+    $swmRe = '^(?i)install(\d*)\.swm$'
+    $asideSuffix = '.lw-old'
+    $asidePaths = New-Object System.Collections.Generic.List[string]
+
+    foreach ($f in @(Get-ChildItem -LiteralPath $destSources -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match $imgRe })) {
+        try { Set-ItemProperty -LiteralPath $f.FullName -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue } catch { }
+        $aside = $f.FullName + $asideSuffix
+        $moved = $false
+        for ($i = 0; $i -lt 12 -and -not $moved; $i++) {
+            try {
+                if (Test-Path -LiteralPath $aside) {
+                    Remove-Item -LiteralPath $aside -Force -ErrorAction Stop
+                }
+                Move-Item -LiteralPath $f.FullName -Destination $aside -Force -ErrorAction Stop
+                $asidePaths.Add($aside) | Out-Null
+                $moved = $true
+            } catch {
+                Start-Sleep -Milliseconds (200 * ($i + 1))
+            }
+        }
+        if (-not $moved -and $Log) {
+            & $Log ("install-refresh: could not move aside '$($f.Name)' (in use); robocopy will overwrite in place")
+        }
+    }
+
     if ($Log) { & $Log ("Refreshing install image from $src") }
     if ($Progress) { & $Progress 5 }
     $psSrcBytes = (Get-ChildItem -LiteralPath $src -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^install(\d*)\.swm$' } |
+        Where-Object { $_.Name -match $swmRe } |
         Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
     if (-not $psSrcBytes -or $psSrcBytes -le 0) { $psSrcBytes = 1 }
+    # /IS /IT: overwrite same-sized/tweaked files. Extra retries for USB share violations.
     $psJob = Start-Job -ScriptBlock {
         param($from, $to)
-        & robocopy.exe $from $to 'install*.swm' /R:2 /W:2 /NFL /NDL /NJH /NJS
+        & robocopy.exe $from $to 'install*.swm' /IS /IT /R:8 /W:3 /NFL /NDL /NJH /NJS /NP
         $LASTEXITCODE
     } -ArgumentList $src, $destSources
+    $lastPct = 5
     while ($psJob.State -eq 'Running') {
         Start-Sleep -Seconds 1
         try {
-            $dstBytes = (Get-ChildItem -LiteralPath $destSources -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '^install(\d*)\.swm$' } |
-                Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
-            if (-not $dstBytes) { $dstBytes = 0 }
-            $pct = [math]::Min(95, [int](100 * $dstBytes / $psSrcBytes))
+            # Sum sizes file-by-file; a locked mid-write chunk must not abort the refresh.
+            $dstBytes = [int64]0
+            foreach ($df in @(Get-ChildItem -LiteralPath $destSources -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -match $swmRe -and $_.Name -notmatch '\.lw-old$' })) {
+                try { $dstBytes += [int64]$df.Length } catch { }
+            }
+            $pct = [math]::Min(95, [math]::Max($lastPct, [int](100 * $dstBytes / $psSrcBytes)))
+            $lastPct = $pct
             if ($Progress) { & $Progress $pct }
         } catch { }
     }
@@ -886,6 +918,23 @@ function Copy-LwInstallSwmSetToVolume {
     if (-not (Test-Path -LiteralPath (Join-Path $destSources 'install.swm'))) {
         throw 'install.swm was not copied to the stick'
     }
+
+    foreach ($aside in $asidePaths) {
+        for ($i = 0; $i -lt 10; $i++) {
+            try {
+                if (Test-Path -LiteralPath $aside) {
+                    Remove-Item -LiteralPath $aside -Force -ErrorAction Stop
+                }
+                break
+            } catch {
+                Start-Sleep -Milliseconds (250 * ($i + 1))
+            }
+        }
+        if ((Test-Path -LiteralPath $aside) -and $Log) {
+            & $Log ("install-refresh: left aside file after retries: $(Split-Path -Leaf $aside)")
+        }
+    }
+
     $man = Join-Path $SetDir 'presplit-manifest.json'
     if (Test-Path -LiteralPath $man) {
         Copy-Item -LiteralPath $man -Destination (Join-Path $destSources 'presplit-manifest.json') -Force

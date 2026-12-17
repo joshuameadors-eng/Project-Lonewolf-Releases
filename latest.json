@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.5.5",
-    "payloadVersion":  "7.5.20",
+    "launcherVersion":  "7.6.6",
+    "payloadVersion":  "7.6.21",
     "channel":  "release",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,9 +35,19 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/latest.json"
              },
-    "portableSha256":  "c30dc24088b5ad4f449f99abeab78fc02745b27208157c3ade7033c764a21d38",
-    "portableSize":  73260333,
+    "portableSha256":  "37ef8021cba359d3e6e1abd236b6c8611693bcf1a6c7aa96a7b32ffe0b0ff970",
+    "portableSize":  73260844,
     "changelog":  [
+                      {
+                          "version":  "7.6.21",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.6.21. Launcher 7.6.6; product and payload 7.6.21.",
+                                          "Fixed",
+                                          "USB stick builder",
+                                          "Quick Update and Full Rebuild leave Waiting immediately. Off-site HQ share probes no longer block the build."
+                                      ]
+                      },
                       {
                           "version":  "7.5.20",
                           "date":  "2026-12-17",

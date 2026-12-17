@@ -319,6 +319,10 @@ if ($DismountOnly) {
     exit 0
 }
 
+# Leave Waiting immediately. HQ/Drive prep below can take a while and must not
+# look like a stuck 0% build.
+Emit @{ event = 'progress'; disk = 0; phase = 'starting'; pct = 2; message = 'Starting...' }
+
 # Startup sweep: prior cancelled/crashed builds may have left mount dirs in %TEMP%.
 # Does not touch LWCache_* (may be a deliberate persistent EspCache for WIM builds).
 Invoke-LwTempOrphanSweep -Reason 'build-start'
@@ -513,12 +517,10 @@ $WpeOcSource = if (-not [string]::IsNullOrWhiteSpace($LocalProjectRoot) -and
     Join-Path $StagingRoot 'WinPE-OCs'
 } elseif (-not [string]::IsNullOrWhiteSpace($WpeOcRoot)) {
     $WpeOcRoot
-} elseif ($DriveHttpDirect) {
-    if (Get-Command -Name Resolve-LwWpeOcRoot -ErrorAction SilentlyContinue) {
-        Resolve-LwWpeOcRoot -ShareRoot (Get-LwHqShareRoot) -LocalOcRoot ''
-    } else {
-        ''
-    }
+} elseif ($DriveHttpDirect -or $OverlayOnly) {
+    # Do not Test-Path the HQ UNC here. Off-site that blocks for minutes with no
+    # disk phase. Drive HTTP / ADK resolution happens later with a bounded probe.
+    ''
 } else {
     Resolve-LwWpeOcRoot -ShareRoot $ShareRoot -LocalOcRoot $shareLayout.WpeOcRoot
 }

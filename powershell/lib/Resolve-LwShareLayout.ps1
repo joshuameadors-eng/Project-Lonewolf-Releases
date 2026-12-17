@@ -111,6 +111,33 @@ function Get-LwHqWpeOcRoot {
     return (Join-Path (Get-LwHqShareRoot) 'WinPE-OCs')
 }
 
+function Test-LwUncRootQuick {
+    # Test-Path on an unreachable UNC can block for minutes. Probe the share root
+    # once (4s) and remember the result for every later path on that share.
+    param([string]$Path)
+    if ($Path -notmatch '^\\\\([^\\]+)\\([^\\]+)') { return $true }
+    if (-not $script:LwUncRootOk) { $script:LwUncRootOk = @{} }
+    $key = ($Matches[1] + '\' + $Matches[2]).ToUpperInvariant()
+    if ($script:LwUncRootOk.ContainsKey($key)) { return [bool]$script:LwUncRootOk[$key] }
+    $root = '\\' + $Matches[1] + '\' + $Matches[2]
+    $ok = $false
+    $job = $null
+    try {
+        $job = Start-Job -ScriptBlock { param($p) Test-Path -LiteralPath $p } -ArgumentList $root
+        if (Wait-Job -Job $job -Timeout 4) {
+            $ok = [bool](Receive-Job -Job $job)
+        } else {
+            Stop-Job -Job $job -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        $ok = $false
+    } finally {
+        if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+    }
+    $script:LwUncRootOk[$key] = $ok
+    return $ok
+}
+
 function Test-LwSharePath {
     param(
         [string]$Path,
@@ -119,6 +146,7 @@ function Test-LwSharePath {
     )
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
     try {
+        if ($Path -match '^\\\\' -and -not (Test-LwUncRootQuick -Path $Path)) { return $false }
         $tp = @{ LiteralPath = $Path; ErrorAction = 'SilentlyContinue' }
         if ($PathType -eq 'Container') { $tp.PathType = 'Container' }
         elseif ($PathType -eq 'Leaf') { $tp.PathType = 'Leaf' }

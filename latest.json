@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.4.4",
-    "payloadVersion":  "7.4.19",
+    "launcherVersion":  "7.5.5",
+    "payloadVersion":  "7.5.20",
     "channel":  "release",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,9 +35,19 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/latest.json"
              },
-    "portableSha256":  "e81b598720c397130b5ea502191cd957157d854c450d463817c8b00debb1d155",
-    "portableSize":  73259455,
+    "portableSha256":  "c30dc24088b5ad4f449f99abeab78fc02745b27208157c3ade7033c764a21d38",
+    "portableSize":  73260333,
     "changelog":  [
+                      {
+                          "version":  "7.5.20",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.5.20. Launcher 7.5.5; product and payload 7.5.20.",
+                                          "Fixed",
+                                          "USB stick builder",
+                                          "ARM Google Drive Full Rebuild: live progress while copying the batch media cache to USB (drive-http-copy), not only during the Drive download."
+                                      ]
+                      },
                       {
                           "version":  "7.4.19",
                           "date":  "2026-12-17",

@@ -2529,9 +2529,34 @@ $workerDiskBlock = {
                     J @{ event='log'; disk=$DiskNumber; message=("drive-http: copying Image Ready package from batch cache '{0}' to USB" -f $DriveMediaCacheDir) }
                     JPhase 'drive-http-copy'
                     JProgress 'drive-http-copy' 0
-                    $rcCache = & robocopy.exe $DriveMediaCacheDir $dataRoot /E /R:2 /W:5 /NP /NJH /NJS /J 2>&1
-                    if ($LASTEXITCODE -ge 8) {
-                        throw ("drive-http: robocopy from batch cache failed (exit $LASTEXITCODE): $($rcCache -join '; ')")
+                    $cacheSrcBytes = (Get-ChildItem -LiteralPath $DriveMediaCacheDir -Recurse -File -ErrorAction SilentlyContinue |
+                        Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
+                    if (-not $cacheSrcBytes -or $cacheSrcBytes -le 0) { $cacheSrcBytes = 1 }
+                    # Background robocopy + byte poll so the UI is not stuck at 0% for the
+                    # multi-GB ARM package copy. /MT:1 avoids FAT32 multi-disk write stalls.
+                    $cacheRoboJob = Start-Job -ScriptBlock {
+                        param($src, $dst)
+                        & robocopy.exe $src $dst /E /R:2 /W:5 /NP /NJH /NJS /MT:1 /J
+                        $LASTEXITCODE
+                    } -ArgumentList $DriveMediaCacheDir, $dataRoot
+                    while ($cacheRoboJob.State -eq 'Running') {
+                        Start-Sleep -Seconds 2
+                        try {
+                            $dstBytes = (Get-ChildItem -LiteralPath $dataRoot -Recurse -File -ErrorAction SilentlyContinue |
+                                Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
+                            if (-not $dstBytes) { $dstBytes = 0 }
+                            if ($dstBytes -ge ($cacheSrcBytes * 0.99)) {
+                                J @{ event='progress'; disk=$DiskNumber; phase='drive-http-copy'; pct=88; flushing=$true; label='Finalizing...' }
+                            } else {
+                                $pct = [math]::Min(88, [int](100 * $dstBytes / $cacheSrcBytes))
+                                JProgress 'drive-http-copy' $pct
+                            }
+                        } catch { }
+                    }
+                    $cacheRc = Receive-Job -Job $cacheRoboJob | Select-Object -Last 1
+                    Remove-Job -Job $cacheRoboJob -Force -ErrorAction SilentlyContinue
+                    if ([int]$cacheRc -ge 8) {
+                        throw ("drive-http: robocopy from batch cache failed (exit {0})" -f $cacheRc)
                     }
                     JProgress 'drive-http-copy' 100
                 } elseif (-not [string]::IsNullOrWhiteSpace($DriveHttpLibPath) -and (Test-Path -LiteralPath $DriveHttpLibPath)) {

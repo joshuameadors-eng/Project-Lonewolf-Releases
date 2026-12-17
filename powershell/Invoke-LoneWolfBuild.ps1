@@ -2544,8 +2544,12 @@ $workerDiskBlock = {
                     Invoke-LwDriveHttpMediaToVolume -DiskNumber $DiskNumber -DestRoot $dataRoot -FolderId $folderId `
                         -Arch $WorkflowType -Edition $WindowsEdition -OnJsonLine {
                         param($line)
-                        $t = [string]$line
-                        if ($t.TrimStart().StartsWith('{')) { Write-Output $t }
+                        if ([string]::IsNullOrWhiteSpace($line)) { return }
+                        $trim = $line.TrimStart()
+                        if (-not $trim.StartsWith('{')) { return }
+                        # Job output must stay on the success stream so the parent
+                        # Receive-Job loop can forward via [Console]::Out.
+                        Write-Output $trim
                     }
                 } else {
                     throw 'drive-http: batch cache missing and Drive HTTP helper not available'
@@ -2828,12 +2832,12 @@ $workerDiskBlock = {
                             Where-Object { $_.Name -match '^install(\d*)\.(swm|wim|esd)$' } |
                             Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
                         if (-not $psSrcBytes -or $psSrcBytes -le 0) { $psSrcBytes = 1 }
-                        # Robocopy the set as a nested job with /MT:3 so the three .swm files
-                        # copy in PARALLEL (multi-threaded), while the outer loop polls the
-                        # growing destination bytes to emit live wim-presplit progress.
+                        # Nested robocopy with live byte-progress. Use /MT:1 on USB FAT32:
+                        # parallel /MT plus multi-disk jobs often stalls mid-.swm with 0% CPU
+                        # (write-back deadlock). Outer loop still polls dest sizes for UI.
                         $psJob = Start-Job -ScriptBlock {
                             param($src, $dst)
-                            & robocopy.exe $src $dst 'install*.swm' 'install.wim' 'install.esd' /MT:3 /R:2 /W:5 /NP /NJH /NJS
+                            & robocopy.exe $src $dst 'install*.swm' 'install.wim' 'install.esd' /MT:1 /R:2 /W:5 /NP /NJH /NJS
                             $LASTEXITCODE
                         } -ArgumentList $lwChunkSrc, $dataSources
 
@@ -4822,12 +4826,25 @@ try {
                 exit 1
             }
             EmitLog -Disk 0 -Msg ("drive-http: downloading Image Ready package once to batch cache '{0}'" -f $batchDriveMediaCacheDir)
+            Emit @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = 0; message = 'Downloading media from Google Drive...' }
             Invoke-LwDriveHttpMediaToDir -DestRoot $batchDriveMediaCacheDir -FolderId $folderId `
                 -Arch $wfUpper -Edition $winEdition -OnJsonLine {
                 param($line)
-                $t = [string]$line
-                if ($t.TrimStart().StartsWith('{')) { Write-Output $t }
+                if ([string]::IsNullOrWhiteSpace($line)) { return }
+                $trim = $line.TrimStart()
+                if (-not $trim.StartsWith('{')) { return }
+                try {
+                    $obj = $trim | ConvertFrom-Json -ErrorAction Stop
+                    if ($obj.event -eq 'log' -and $obj.message) {
+                        EmitLog -Disk 0 -Msg ([string]$obj.message)
+                    } elseif ($obj.event -eq 'progress' -and ($null -ne $obj.pct)) {
+                        Emit @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = [int]$obj.pct }
+                    } elseif ($obj.event -eq 'error' -and $obj.message) {
+                        EmitError -Disk 0 -Msg ([string]$obj.message)
+                    }
+                } catch { }
             }
+            Emit @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = 100 }
         } else {
             EmitLog -Disk 0 -Msg ("drive-http: reusing complete batch media cache at '{0}'" -f $batchDriveMediaCacheDir)
         }
@@ -5093,14 +5110,19 @@ try {
                 $out = Receive-Job $diskJob -ErrorAction SilentlyContinue
                 foreach ($line in @($out)) {
                     $line = [string]$line
-                    if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                    if ($line.TrimStart().StartsWith('{')) {
+                        # Mirror Emit: Console.Out reaches Electron; Write-Output can be captured.
+                        [Console]::Out.WriteLine($line)
+                    }
                 }
                 if ($diskJob.State -eq 'Running') { Start-Sleep -Milliseconds 300 }
             } until ($diskJob.State -ne 'Running')
             $out = Receive-Job $diskJob -ErrorAction SilentlyContinue
             foreach ($line in @($out)) {
                 $line = [string]$line
-                if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                if ($line.TrimStart().StartsWith('{')) {
+                    [Console]::Out.WriteLine($line)
+                }
             }
             if ($diskJob.State -eq 'Completed') {
                 $succeeded.Add($diskNum)
@@ -5124,13 +5146,17 @@ try {
             $out = Receive-Job -Job $j.Job -Keep:$false -ErrorAction SilentlyContinue
             foreach ($line in @($out)) {
                 $line = [string]$line
-                if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                if ($line.TrimStart().StartsWith('{')) {
+                    [Console]::Out.WriteLine($line)
+                }
             }
             if ($j.Job.State -notin @('Running','NotStarted')) {
                 $tail = Receive-Job -Job $j.Job -ErrorAction SilentlyContinue
                 foreach ($line in @($tail)) {
                     $line = [string]$line
-                    if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                    if ($line.TrimStart().StartsWith('{')) {
+                        [Console]::Out.WriteLine($line)
+                    }
                 }
                 if ($j.Job.State -eq 'Completed') {
                     $succeeded.Add($j.Disk)

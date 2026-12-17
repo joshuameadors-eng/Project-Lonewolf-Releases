@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.2.2",
-    "payloadVersion":  "7.2.17",
+    "launcherVersion":  "7.3.3",
+    "payloadVersion":  "7.3.18",
     "channel":  "release",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,9 +35,20 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/latest.json"
              },
-    "portableSha256":  "4f2710511a19d689f0d4898d025596697593f71fdc01d8fc1a6da5d04a72aa95",
-    "portableSize":  73258779,
+    "portableSha256":  "b06b2fc08132d18cd827a263bb31fb040bdecb084aa93520859a712bf85af10f",
+    "portableSize":  73259217,
     "changelog":  [
+                      {
+                          "version":  "7.3.18",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.3.18. Launcher 7.3.3; product and payload 7.3.18.",
+                                          "Changed",
+                                          "USB stick builder",
+                                          "Live progress during Google Drive media download and per-disk jobs (no longer stuck at Waiting 0%).",
+                                          "Safer install*.swm copy to FAT32; Cancel kills the full build process tree."
+                                      ]
+                      },
                       {
                           "version":  "7.2.17",
                           "date":  "2026-12-17",

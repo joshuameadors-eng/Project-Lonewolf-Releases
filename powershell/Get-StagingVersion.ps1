@@ -330,7 +330,7 @@ try {
                     if (Get-Command -Name Test-LwPreSplitBootInjected -ErrorAction SilentlyContinue) {
                         $output.preSplitBootInjected = [bool](Test-LwPreSplitBootInjected -SetDir $setDir)
                     }
-                    $wantMediaPkg = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share')
+                    $wantMediaPkg = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share' -or $resolvedMediaSource -eq 'local')
                     if ($wantMediaPkg -and -not $output.preSplitMediaPackage) {
                         $output.preSplitMatchesIso = $false
                     } elseif ($wantMediaPkg -and $output.preSplitMediaPackage) {
@@ -342,7 +342,7 @@ try {
                 }
             }
             # Image Ready (share or googleDrive): full ISO tree under PreSplit\<set>\ - no .iso required.
-            $wantMediaPkg = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share')
+            $wantMediaPkg = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share' -or $resolvedMediaSource -eq 'local')
             if ($wantMediaPkg -and -not $output.preSplitMatchesIso -and
                 (Get-Command -Name Test-LwPreSplitMediaPackage -ErrorAction SilentlyContinue)) {
                 if (Test-LwPreSplitMediaPackage -SetDir $setDir) {
@@ -422,7 +422,7 @@ if ($remoteSku -and $remoteSku.imageVersion) {
 # --- Build mode (WIM preferred over ISO) ------------------------------------
 # Home is ISO-only unless Image Ready package on share/Drive (no SKU-aware staged WIM).
 # Soft Image Ready (share + Drive): media package alone; inject runs on Rebuild if needed.
-$mediaPkgImageReady = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share') -and
+$mediaPkgImageReady = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share' -or $resolvedMediaSource -eq 'local') -and
     $output.preSplitMediaPackage
 if ($winEdition -eq 'Home' -and -not $output.isoAvailable -and -not $mediaPkgImageReady) {
     $output.buildMode = 'none'

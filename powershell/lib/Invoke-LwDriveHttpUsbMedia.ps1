@@ -127,6 +127,39 @@ function Invoke-LwDriveHttpNodeScript {
     }
 }
 
+function Invoke-LwDriveHttpMediaToDir {
+    param(
+        [Parameter(Mandatory)][string] $DestRoot,
+        [Parameter(Mandatory)][string] $FolderId,
+        [Parameter(Mandatory)][string] $Arch,
+        [string] $Edition = 'Pro',
+        [switch] $InstallSwmOnly,
+        [scriptblock] $OnJsonLine
+    )
+    if ([string]::IsNullOrWhiteSpace($DestRoot)) { throw 'drive-http: DestRoot is empty' }
+    $script = $env:LONEWOLF_DRIVE_HTTP_SCRIPT
+    if ([string]::IsNullOrWhiteSpace($script) -or -not (Test-Path -LiteralPath $script)) {
+        throw 'drive-http: LONEWOLF_DRIVE_HTTP_SCRIPT is not set or script is missing'
+    }
+    New-Item -ItemType Directory -Force -Path $DestRoot -ErrorAction SilentlyContinue | Out-Null
+    $dest = $DestRoot.TrimEnd('\')
+    $ed = if ($Edition -match '^(?i)home$') { 'Home' } else { 'Pro' }
+    $argParts = @(
+        (Format-LwDriveHttpWinArg $script),
+        '--folder-id', (Format-LwDriveHttpWinArg $FolderId),
+        '--dest', (Format-LwDriveHttpWinArg $dest),
+        '--arch', (Format-LwDriveHttpWinArg $Arch),
+        '--edition', (Format-LwDriveHttpWinArg $ed),
+        '--disk', '0'
+    )
+    if ($InstallSwmOnly) { $argParts += '--install-swm-only' }
+    $warm = $env:LONEWOLF_DRIVE_WARM_MANIFEST
+    if (-not [string]::IsNullOrWhiteSpace($warm) -and (Test-Path -LiteralPath $warm)) {
+        $argParts += @('--warm-manifest', (Format-LwDriveHttpWinArg $warm))
+    }
+    Invoke-LwDriveHttpNodeScript -ScriptPath $script -ArgParts $argParts -OnJsonLine $OnJsonLine
+}
+
 function Invoke-LwDriveHttpMediaToVolume {
     param(
         [Parameter(Mandatory)][int] $DiskNumber,

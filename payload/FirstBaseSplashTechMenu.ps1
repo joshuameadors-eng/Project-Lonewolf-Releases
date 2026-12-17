@@ -464,21 +464,27 @@ function Update-FbSplashRadialItemPositions {
     $script:FbSplashRadialLogoX = $cx
     $script:FbSplashRadialLogoY = $cy
     $compact = [bool]$script:Preview
-    $orbit = 172.0
+    # Orbit scales from logo size so a smaller LogoHost keeps the radial
+    # chips close without clipping the top edge.
+    $logoSize = 140.0
+    try {
+        if ($logo.ActualWidth -gt 40) { $logoSize = [double]$logo.ActualWidth }
+    } catch {}
+    $orbit = [Math]::Max(150.0, ($logoSize * 1.15))
     $halfW = 40.0
     $halfCircle = 34.0
     $btnW = 80.0
     $btnH = 104.0
-    $minY = 48.0
+    $minY = 40.0
     if ($compact) {
         # Smaller chips on the side and lower arc. The logo sits near the top
         # of the design canvas, so a full circle clips through the top edge.
-        $orbit = 118.0
+        $orbit = [Math]::Max(100.0, ($logoSize * 0.85))
         $halfW = 24.0
         $halfCircle = 13.0
         $btnW = 48.0
         $btnH = 42.0
-        $minY = 52.0
+        $minY = 48.0
     }
     $maxX = [double]$canvas.ActualWidth
     $maxY = [double]$canvas.ActualHeight
@@ -670,9 +676,10 @@ function Start-FbSplashPowerWatch {
             if ($exited -and $ec -ne 0 -and -not $script:FbSplashPowerFallbackTried) {
                 $script:FbSplashPowerFallbackTried = $true
                 $kind = [string]$script:FbSplashPowerFallbackKind
+                # Firmware must not fall back to a normal Windows restart.
                 if ($kind -eq 'restart') {
-                    Write-FbSplashTechLog ("firmware restart exit {0}; falling back to /r" -f $ec) 'WARN'
-                    Set-FbSplashBusyOverlay 'Please wait - firmware restart not available; restarting Windows...'
+                    Write-FbSplashTechLog ("power watch fallback restart exit {0}" -f $ec) 'WARN'
+                    Set-FbSplashBusyOverlay 'Please wait - restarting...'
                     Invoke-FbSplashIssueShutdown -Kind 'restart'
                     return
                 }
@@ -713,6 +720,16 @@ function Invoke-FbSplashIssueShutdown {
     if (-not (Test-Path -LiteralPath $shutdown)) { $shutdown = 'shutdown.exe' }
     $shutArgs = @()
     if ($Kind -eq 'firmware') {
+        # Arm OsIndications before /fw so a later /r (only when armed) still
+        # opens firmware. Never treat a failed /fw as a normal Windows reboot.
+        try {
+            if (Get-Command Test-FbSplashFirmwareRestartSupported -ErrorAction SilentlyContinue) {
+                [void](Test-FbSplashFirmwareRestartSupported)
+            }
+            if (([System.Management.Automation.PSTypeName]'FbSplashEfiBoot').Type) {
+                [void][FbSplashEfiBoot]::Arm()
+            }
+        } catch {}
         $shutArgs = @('/r', '/fw', '/f', '/t', '0')
     } elseif ($Kind -eq 'shutdown') {
         $shutArgs = @('/s', '/f', '/t', '0')
@@ -735,6 +752,24 @@ function Invoke-FbSplashIssueShutdown {
 function Start-FbSplashTechRestart {
     param([switch]$Firmware)
     Hide-FbSplashRadialMenu
+    if ($Firmware) {
+        $supported = $true
+        try {
+            if (Get-Command Test-FbSplashFirmwareRestartSupported -ErrorAction SilentlyContinue) {
+                $supported = [bool](Test-FbSplashFirmwareRestartSupported)
+            }
+        } catch { $supported = $false }
+        if (-not $supported) {
+            $hint = 'Firmware setup cannot be opened from Windows. Shut down, power on, and use the firmware key at boot.'
+            try {
+                if (Get-Command Get-FbSplashFirmwareKeyInstructions -ErrorAction SilentlyContinue) {
+                    $hint = Get-FbSplashFirmwareKeyInstructions
+                }
+            } catch {}
+            Set-FbSplashBusyOverlay $hint
+            return
+        }
+    }
     $label = if ($Firmware) { 'Please wait - restarting to firmware...' } else { 'Please wait - restarting...' }
     Set-FbSplashBusyOverlay $label
     try {
@@ -745,12 +780,16 @@ function Start-FbSplashTechRestart {
     $kind = if ($Firmware) { 'firmware' } else { 'restart' }
     $proc = Invoke-FbSplashIssueShutdown -Kind $kind
     $fail = if ($Firmware) {
-        'Restart the device'
+        if (Get-Command Get-FbSplashFirmwareKeyInstructions -ErrorAction SilentlyContinue) {
+            Get-FbSplashFirmwareKeyInstructions
+        } else {
+            'Firmware setup did not start. Shut down and use the firmware key at power-on.'
+        }
     } else {
         'Restart the device'
     }
-    $fallback = if ($Firmware) { 'restart' } else { '' }
-    Start-FbSplashPowerWatch -Proc $proc -FallbackKind $fallback -BusyFailText $fail
+    # Never fall back from firmware to a normal Windows restart.
+    Start-FbSplashPowerWatch -Proc $proc -FallbackKind '' -BusyFailText $fail
 }
 
 function Start-FbSplashTechShutdown {

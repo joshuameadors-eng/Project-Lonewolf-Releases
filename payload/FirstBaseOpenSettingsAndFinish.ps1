@@ -20,12 +20,12 @@ param(
     # 5.0.41 (2382): once the tracked window stops qualifying as live, wait this long for a qualifying
     # live+visible+uncloaked Settings window to reappear (re-host) before concluding the operator closed it.
     [int]$WindowCloseGraceSec = 6,
-# Hardware-gate PASS: private YouTube window; close -> caller seals then sysprep /oobe /reboot.
-# Walk-away close-timeout must NOT seal or power off. FAIL keeps Settings (default).
-# PASS also drops default-render volume to 20% for the video, then restores (Fail/Settings is untouched).
+# Hardware-gate PASS/FAIL: private YouTube window. PASS close -> caller seals then sysprep /oobe /reboot.
+# Walk-away close-timeout must NOT seal or power off. FAIL video is informational; caller owns seal hold.
+# PASS also drops default-render volume to 20% for the video, then restores (Settings path is untouched).
 # If Edge is missing, install it from the payload MSI (or download) and open YouTube — do not fall back to Settings.
     [switch]$YouTubePass,
-    [string]$YouTubeUrl = 'https://www.youtube.com/watch?v=Z0xDBI5aVFo'
+    [string]$YouTubeUrl = ''
 )
 
 Set-StrictMode -Version Latest
@@ -47,6 +47,12 @@ $fbVerCandidates = @(
 foreach ($c in $fbVerCandidates) {
     if (Test-Path -LiteralPath $c) { . $c; break }
 }
+foreach ($idc in @(
+    (Join-Path $PSScriptRoot 'FirstBaseBuildIdentity.ps1'),
+    (Join-Path $FbSetup 'FirstBaseBuildIdentity.ps1')
+)) {
+    if ($idc -and (Test-Path -LiteralPath $idc)) { . $idc; break }
+}
 if (-not (Get-Variable -Name FirstBasePayloadRevision -ErrorAction SilentlyContinue)) {
     $FirstBaseProductVersion = '1.0.0'
     $FirstBasePayloadRevision = 'unknown'
@@ -64,6 +70,7 @@ function Write-FbManualSettingsFinishLog {
         }
         Add-Content -LiteralPath $MirrorLog -Value $line -Encoding ascii -ErrorAction SilentlyContinue
     } catch {}
+    try { Write-FbSuperLog -Category 'operator-gate' -Message $Message -Level $Level } catch {}
 }
 
 # 5.0.39 (2380): ApplicationFrameHost-aware window activation. The visible top-level window for a
@@ -466,8 +473,9 @@ function Wait-FbManualInteractiveExplorer {
     return $false
 }
 
-# Stable default used by the hardware-gate PASS path (video id resolved into local embed host).
-$script:FbHardwareGateYoutubeUrl = 'https://www.youtube.com/embed/Z0xDBI5aVFo?autoplay=1'
+# Stable defaults (video id resolved into local embed host).
+$script:FbHardwareGateYoutubeUrl = 'https://www.youtube.com/embed/2TcTc4YmS9c?autoplay=1'
+$script:FbHardwareGateYoutubeFailUrl = 'https://www.youtube.com/embed/gX3Vv_97vzI?autoplay=1'
 $script:FbHardwareGateBrowserProfile = Join-Path $env:TEMP 'FirstBaseHwGateBrowser'
 $script:FbYoutubeGatePauseAfterSec = 240
 
@@ -478,7 +486,58 @@ function Get-FbYoutubeVideoId {
     if ($u -match 'youtu\.be/([A-Za-z0-9_-]{6,})') { return $Matches[1] }
     if ($u -match '[?&]v=([A-Za-z0-9_-]{6,})') { return $Matches[1] }
     if ($u -match 'youtube\.com/shorts/([A-Za-z0-9_-]{6,})') { return $Matches[1] }
-    return 'Z0xDBI5aVFo'
+    return '2TcTc4YmS9c'
+}
+
+function Get-FbLonewolfConfig {
+    foreach ($p in @(
+        'C:\ProgramData\FirstBase\Lonewolf.cfg'
+        'C:\Windows\Setup\FirstBase\Lonewolf.cfg'
+    )) {
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        try {
+            $raw = Get-Content -LiteralPath $p -Raw -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+            return ($raw | ConvertFrom-Json)
+        } catch {}
+    }
+    return $null
+}
+
+function Select-FbHardwareGateVideoUrl {
+    param(
+        [ValidateSet('Pass','Fail')][string]$Outcome,
+        [string]$DefaultUrl
+    )
+    $cfg = Get-FbLonewolfConfig
+    $node = $null
+    try {
+        if ($cfg -and $cfg.hardwareGate) {
+            if ($Outcome -eq 'Pass') { $node = $cfg.hardwareGate.pass } else { $node = $cfg.hardwareGate.fail }
+        }
+    } catch {}
+    $ids = New-Object System.Collections.Generic.List[string]
+    if ($node -and $node.videos) {
+        foreach ($v in @($node.videos)) {
+            $s = [string]$v
+            $parsed = ''
+            if ($s -match '(?:v=|youtu\.be/|embed/|shorts/)([A-Za-z0-9_-]{6,})') { $parsed = $Matches[1] }
+            elseif ($s -match '^[A-Za-z0-9_-]{6,15}$') { $parsed = $s }
+            if ($parsed -and -not $ids.Contains($parsed)) { [void]$ids.Add($parsed) }
+        }
+    }
+    if ($ids.Count -eq 0) { return $DefaultUrl }
+    $random = $false
+    try {
+        if ($node.PSObject.Properties.Name -contains 'randomPick') { $random = [bool]$node.randomPick }
+        elseif ($node.PSObject.Properties.Name -contains 'randompick') { $random = [bool]$node.randompick }
+        elseif ([string]$node.pick -match '(?i)^random$') { $random = $true }
+    } catch {}
+    $pick = $ids[0]
+    if ($random -and $ids.Count -gt 1) {
+        $pick = $ids[(Get-Random -Minimum 0 -Maximum $ids.Count)]
+    }
+    return ('https://www.youtube.com/watch?v={0}' -f $pick)
 }
 
 function Get-FbYoutubeGatePlayerHtml {
@@ -487,7 +546,7 @@ function Get-FbYoutubeGatePlayerHtml {
         [int]$PauseAfterSec = 240
     )
     $id = ($VideoId -replace '[^A-Za-z0-9_-]', '')
-    if ([string]::IsNullOrWhiteSpace($id)) { $id = 'Z0xDBI5aVFo' }
+    if ([string]::IsNullOrWhiteSpace($id)) { $id = '2TcTc4YmS9c' }
     $pauseMs = [Math]::Max(1000, $PauseAfterSec * 1000)
     # Single-purpose player page: embed only (no watch chrome), loop until pause, then hold.
     return @"
@@ -876,7 +935,13 @@ function Set-FbYoutubePassRenderVolumeLow {
             $result.Snap = $null
         }
         try {
-            [FbDefaultRenderVolume]::Set([float]0.20, $false)
+            $volScalar = 0.20
+            try {
+                if ($null -ne $script:FbYoutubeGateVolumeScalar) { $volScalar = [double]$script:FbYoutubeGateVolumeScalar }
+            } catch { $volScalar = 0.20 }
+            if ($volScalar -lt 0) { $volScalar = 0 }
+            if ($volScalar -gt 1) { $volScalar = 1 }
+            [FbDefaultRenderVolume]::Set([float]$volScalar, $false)
             $result.Applied = $true
             Write-FbManualSettingsFinishLog 'hardware-gate PASS: set default render volume to 20% unmuted for YouTube.' 'INFO'
         } catch {
@@ -934,7 +999,21 @@ function Invoke-FbYoutubePassAndWait {
     }
 
     $sourceUrl = $YouTubeUrl
+    if ([string]::IsNullOrWhiteSpace($sourceUrl)) {
+        $sourceUrl = Select-FbHardwareGateVideoUrl -Outcome Pass -DefaultUrl 'https://www.youtube.com/watch?v=2TcTc4YmS9c'
+    }
     if ([string]::IsNullOrWhiteSpace($sourceUrl)) { $sourceUrl = $script:FbHardwareGateYoutubeUrl }
+    try {
+        $gateCfg = Get-FbLonewolfConfig
+        $passNode = $null
+        if ($gateCfg -and $gateCfg.hardwareGate) { $passNode = $gateCfg.hardwareGate.pass }
+        if ($passNode -and $passNode.pauseAfterSec) {
+            $script:FbYoutubeGatePauseAfterSec = [int]$passNode.pauseAfterSec
+        }
+        if ($passNode -and $null -ne $passNode.volumeScalar) {
+            $script:FbYoutubeGateVolumeScalar = [double]$passNode.volumeScalar
+        }
+    } catch {}
     $videoId = Get-FbYoutubeVideoId -Url $sourceUrl
     $pauseAfterSec = [int]$script:FbYoutubeGatePauseAfterSec
     if ($pauseAfterSec -lt 30) { $pauseAfterSec = 240 }

@@ -174,6 +174,10 @@ param(
     # Public Drive folder → USB over HTTPS (no local ShareRoot cache). npm start / packaged when Desktop absent.
     [switch] $DriveHttpDirect,
     [string] $DriveHttpFolderId = '',
+    # Shared Google Drive media cache (one download per batch; workers robocopy to USB).
+    [string] $DriveMediaCacheDir = '',
+    # Quick Update: pre-downloaded install*.swm set (main thread / batch cache).
+    [string] $LcuRefreshSetDir = '',
     # Quick Update image identity from the same Image Ready source the Builder shows
     # (Drive version.json). When set, do not compare the stick to local UUP.
     [string] $QuickUpdateImageVersion = '',
@@ -186,6 +190,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+$batchLcuRefreshSetDir = ''
+if (-not [string]::IsNullOrWhiteSpace($LcuRefreshSetDir)) {
+    $batchLcuRefreshSetDir = [string]$LcuRefreshSetDir
+}
 
 # --- JSON event emitter -------------------------------------------------------
 function Emit {
@@ -1276,7 +1285,9 @@ function Build-Cache {
             @{ Src = (Join-Path $ContentRoot 'Show-UpdateProgress.ps1');                      Dst = 'FirstBase\WUPayload\Show-UpdateProgress.ps1' },
             @{ Src = (Join-Path $ContentRoot 'FirstBaseSplashTechMenu.ps1');                  Dst = 'FirstBase\WUPayload\FirstBaseSplashTechMenu.ps1' },
             @{ Src = (Join-Path $ContentRoot 'Tools\seal_command.txt');                       Dst = 'FirstBase\WUPayload\Tools\seal_command.txt' },
-            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' }
+            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\Lonewolf.cfg' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\WUPayload\Lonewolf.cfg' }
         )
         if (-not $stageWuPayload) {
             $overlayMap = @($overlayMap | Where-Object { -not (Test-LwUpdatePayloadOverlayDest -Destination $_.Dst) })
@@ -1536,7 +1547,9 @@ function Build-IsoCache {
             @{ Src = (Join-Path $ContentRoot 'Show-UpdateProgress.ps1');                      Dst = 'FirstBase\WUPayload\Show-UpdateProgress.ps1' },
             @{ Src = (Join-Path $ContentRoot 'FirstBaseSplashTechMenu.ps1');                  Dst = 'FirstBase\WUPayload\FirstBaseSplashTechMenu.ps1' },
             @{ Src = (Join-Path $ContentRoot 'Tools\seal_command.txt');                       Dst = 'FirstBase\WUPayload\Tools\seal_command.txt' },
-            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' }
+            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\Lonewolf.cfg' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\WUPayload\Lonewolf.cfg' }
         )
         if (-not $stageWuPayload) {
             $overlayMap = @($overlayMap | Where-Object { -not (Test-LwUpdatePayloadOverlayDest -Destination $_.Dst) })
@@ -2028,6 +2041,7 @@ $workerDiskBlock = {
         [bool]   $DriveHttpDirect,
         [string] $DriveHttpFolderId,
         [string] $DriveHttpLibPath,
+        [string] $DriveMediaCacheDir,
         # Main-thread Ensure-LwWinPeUiForBuild cache (…\AMD64, …\ARM64). Empty = ContentRoot only.
         [string] $WinPeUiCacheRoot,
         [string] $LcuLibPath,
@@ -2511,21 +2525,30 @@ $workerDiskBlock = {
 
             $driveHttpMediaOnVolume = $false
             if ($DriveHttpDirect -and -not $OverlayOnly) {
-                if (-not [string]::IsNullOrWhiteSpace($DriveHttpLibPath) -and (Test-Path -LiteralPath $DriveHttpLibPath)) {
+                if (-not [string]::IsNullOrWhiteSpace($DriveMediaCacheDir) -and (Test-Path -LiteralPath $DriveMediaCacheDir)) {
+                    J @{ event='log'; disk=$DiskNumber; message=("drive-http: copying Image Ready package from batch cache '{0}' to USB" -f $DriveMediaCacheDir) }
+                    JPhase 'drive-http-copy'
+                    JProgress 'drive-http-copy' 0
+                    $rcCache = & robocopy.exe $DriveMediaCacheDir $dataRoot /E /R:2 /W:5 /NP /NJH /NJS /J 2>&1
+                    if ($LASTEXITCODE -ge 8) {
+                        throw ("drive-http: robocopy from batch cache failed (exit $LASTEXITCODE): $($rcCache -join '; ')")
+                    }
+                    JProgress 'drive-http-copy' 100
+                } elseif (-not [string]::IsNullOrWhiteSpace($DriveHttpLibPath) -and (Test-Path -LiteralPath $DriveHttpLibPath)) {
                     . $DriveHttpLibPath
-                }
-                $folderId = $DriveHttpFolderId
-                if ([string]::IsNullOrWhiteSpace($folderId)) {
-                    throw 'drive-http: DriveHttpFolderId is missing'
-                }
-                J @{ event='log'; disk=$DiskNumber; message='drive-http: downloading Image Ready package from Google Drive to USB volume' }
-                # Forward Node JSON on the job pipeline (Write-Output). Console.Out from
-                # Start-Job is not captured by Receive-Job, so real drive-http errors were lost.
-                Invoke-LwDriveHttpMediaToVolume -DiskNumber $DiskNumber -DestRoot $dataRoot -FolderId $folderId `
-                    -Arch $WorkflowType -Edition $WindowsEdition -OnJsonLine {
-                    param($line)
-                    $t = [string]$line
-                    if ($t.TrimStart().StartsWith('{')) { Write-Output $t }
+                    $folderId = $DriveHttpFolderId
+                    if ([string]::IsNullOrWhiteSpace($folderId)) {
+                        throw 'drive-http: DriveHttpFolderId is missing'
+                    }
+                    J @{ event='log'; disk=$DiskNumber; message='drive-http: downloading Image Ready package from Google Drive to USB volume (no batch cache)' }
+                    Invoke-LwDriveHttpMediaToVolume -DiskNumber $DiskNumber -DestRoot $dataRoot -FolderId $folderId `
+                        -Arch $WorkflowType -Edition $WindowsEdition -OnJsonLine {
+                        param($line)
+                        $t = [string]$line
+                        if ($t.TrimStart().StartsWith('{')) { Write-Output $t }
+                    }
+                } else {
+                    throw 'drive-http: batch cache missing and Drive HTTP helper not available'
                 }
                 if (Get-Command -Name Move-LwUsbMediaRootArtifacts -ErrorAction SilentlyContinue) {
                     Move-LwUsbMediaRootArtifacts -VolRoot $dataRoot
@@ -3516,6 +3539,8 @@ $workerDiskBlock = {
             @{ Src = (Join-Path $ContentRoot 'FirstBaseSplashTechMenu.ps1');                  Dst = 'FirstBase\WUPayload\FirstBaseSplashTechMenu.ps1' },
                         @{ Src = (Join-Path $ContentRoot 'Tools\seal_command.txt');                       Dst = 'FirstBase\WUPayload\Tools\seal_command.txt' },
                         @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' },
+                        @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\Lonewolf.cfg' },
+                        @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\WUPayload\Lonewolf.cfg' },
                         @{ Src = (Join-Path $ContentRoot 'Deploy\Fonts\cascadiamono.ttf');                 Dst = 'FirstBase\Deploy\Fonts\cascadiamono.ttf' }
                     )
                     if (-not $stageWuPayload) {
@@ -3750,6 +3775,11 @@ $workerDiskBlock = {
                 . $DriveHttpLibPath
             }
             if ($behind -and [string]::IsNullOrWhiteSpace($refreshSet) -and
+                -not [string]::IsNullOrWhiteSpace($DriveMediaCacheDir) -and
+                (Test-Path -LiteralPath (Join-Path $DriveMediaCacheDir 'sources\install.swm'))) {
+                $refreshSet = [string]$DriveMediaCacheDir
+                J @{ event='log'; disk=$DiskNumber; message=("Refreshing install image: using batch Drive cache '{0}'" -f $refreshSet) }
+            } elseif ($behind -and [string]::IsNullOrWhiteSpace($refreshSet) -and
                 -not [string]::IsNullOrWhiteSpace($DriveHttpFolderId) -and
                 (Get-Command -Name Invoke-LwDriveHttpMediaToVolume -ErrorAction SilentlyContinue)) {
                 $dl = Join-Path $env:TEMP ('LW-LcuStick-' + $DiskNumber)
@@ -3895,6 +3925,9 @@ $workerDiskBlock = {
                     $stamp.destage = $true
                     $stamp.channel = 'destage'
                     if ($DestageSkipWu) { $stamp.destageSkipWu = $true }
+                } else {
+                    # Full rewrite: never leave a prior destage flag on the stick.
+                    $stamp.channel = 'release'
                 }
                 if ($ImageInRam) { $stamp.imageInRam = $true }
                 $stamp.builtAt = (Get-Date -Format 'o')
@@ -4202,7 +4235,10 @@ try {
     $useIsoMode = $false
     $isoDriveLetter = ''
     $driveMediaPackageDir = ''
-    $wantMediaPkgSource = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share')
+    $wantMediaPkgSource = ($resolvedMediaSource -eq 'googleDrive' -or $resolvedMediaSource -eq 'share' -or
+        $resolvedMediaSource -eq 'local' -or $DestageMedia)
+    $lonewolfFullBuild = (-not $OverlayOnly) -and (-not $NoPayload) -and (-not $QuickInstall) -and
+        ($wfUpper -eq 'AMD64' -or $wfUpper -eq 'ARM64')
 
     if (-not $OverlayOnly -and $DriveHttpDirect) {
         $useIsoMode = $true
@@ -4212,9 +4248,9 @@ try {
             isoFile        = 'Google Drive (HTTPS direct)'
             windowsEdition = $winEdition
             mediaPackage   = $true
-            message        = 'Google Drive Image Ready package will download to the USB volume during build'
+            message        = 'Google Drive Image Ready: one batch download, then each USB copies from the shared media cache'
         }
-        EmitLog -Disk 0 -Msg 'googleDrive: Drive HTTP direct to USB enabled (public folder over HTTPS)'
+        EmitLog -Disk 0 -Msg 'googleDrive: Drive HTTP batch media cache (download once, copy per stick)'
         # Prefer packages that already carry injected boot.wim (skip per-disk DISM).
         # Keep $WpeOcSource for inject fallback when the package has no sentinel.
         $script:DriveHttpSupportRoot = ''
@@ -4269,6 +4305,17 @@ try {
             $isoItem = Find-LWWindowsIso @isoFind
         }
         if ($isoItem) {
+            if ($lonewolfFullBuild -and -not $ForceIsoMode) {
+                $msg = if ($resolvedMediaSource -eq 'googleDrive') {
+                    "LoneWolf Full Rebuild requires an Image Ready package on Google Drive (not mounting ISO '$($isoItem.Name)'). Wait for the Drive package or run Stage ISO to publish Image Ready."
+                } elseif ($DestageMedia -or $resolvedMediaSource -eq 'local') {
+                    "LoneWolf Full Rebuild requires a local Image Ready package under '$PreSplitRoot' (not mounting ISO '$($isoItem.Name)'). Run Stage ISO to build PreSplit / Image Ready."
+                } else {
+                    "LoneWolf Full Rebuild requires a share Image Ready package (not mounting ISO '$($isoItem.Name)'). Run Stage ISO on the share first."
+                }
+                Emit @{ event='error'; disk=-1; message=$msg }
+                exit 1
+            }
             if ($DestageMedia) {
                 EmitLog -Disk 0 -Msg "destage: using local UUP ISO '$($isoItem.FullName)'; PreSplit '$PreSplitRoot'"
             }
@@ -4469,14 +4516,21 @@ try {
         $userProvidedCache = $false
         $espCache = ''
         $overlayCache = ''
-    } elseif ($DriveHttpDirect) {
-        # HTTP direct: media + boot files land on the stick; never Build-Cache / EspCache.
-        # Per-disk inject is skipped only when the downloaded package carries a valid sentinel.
-        EmitLog -Disk 0 -Msg 'drive-http: skipping local ESP/overlay cache - package downloads onto USB (no LWCache staging)'
+    } elseif ($DriveHttpDirect -and [string]::IsNullOrWhiteSpace($DriveMediaCacheDir) -and
+              -not $userProvidedCache) {
+        # HTTP direct without batch cache or user CacheRoot: legacy per-stick path (no EspCache).
+        EmitLog -Disk 0 -Msg 'drive-http: skipping local ESP/overlay cache - package copies onto USB (no LWCache staging)'
         $CacheRoot = ''
         $userProvidedCache = $false
         $espCache = ''
         $overlayCache = ''
+    } elseif ($DriveHttpDirect -and (-not [string]::IsNullOrWhiteSpace($DriveMediaCacheDir) -or $userProvidedCache)) {
+        EmitLog -Disk 0 -Msg 'drive-http: batch media cache - workers copy package to USB; optional CacheRoot unchanged for overlay templates'
+        if (-not $userProvidedCache) {
+            $CacheRoot = ''
+            $espCache = ''
+            $overlayCache = ''
+        }
     } elseif (-not [string]::IsNullOrEmpty($isoDriveLetter) -and
               -not [string]::IsNullOrWhiteSpace($bootInjectSourcesDirForWorker)) {
         # Image Ready / ISO folder already has injected boot.wim + sentinel - copy only.
@@ -4743,6 +4797,45 @@ try {
     }
     EmitLog -Disk 0 -Msg "WinPE-OCs for $wfUpper inject -> '$wpeOcStaging'"
 
+    $batchDriveMediaCacheDir = ''
+    if (-not [string]::IsNullOrWhiteSpace($DriveMediaCacheDir)) {
+        $batchDriveMediaCacheDir = $DriveMediaCacheDir.TrimEnd('\')
+    } elseif ($DriveHttpDirect -and -not $OverlayOnly) {
+        $batchDriveMediaCacheDir = Join-Path $env:ProgramData "LoneWolf\MediaCache\$wfUpper\$winEdition"
+    }
+
+    if ($DriveHttpDirect -and -not $OverlayOnly -and -not [string]::IsNullOrWhiteSpace($batchDriveMediaCacheDir)) {
+        New-Item -ItemType Directory -Force -Path $batchDriveMediaCacheDir -ErrorAction SilentlyContinue | Out-Null
+        $cachePkgOk = $false
+        if (Get-Command -Name Test-LwPreSplitMediaPackage -ErrorAction SilentlyContinue) {
+            $cachePkgOk = [bool](Test-LwPreSplitMediaPackage -SetDir $batchDriveMediaCacheDir)
+        } else {
+            $cachePkgOk = Test-Path -LiteralPath (Join-Path $batchDriveMediaCacheDir 'sources\install.swm')
+        }
+        if (-not $cachePkgOk) {
+            if (-not (Get-Command -Name Invoke-LwDriveHttpMediaToDir -ErrorAction SilentlyContinue)) {
+                if (Test-Path -LiteralPath $DriveHttpLibPath) { . $DriveHttpLibPath }
+            }
+            $folderId = $DriveHttpFolderId
+            if ([string]::IsNullOrWhiteSpace($folderId)) {
+                Emit @{ event='error'; disk=-1; message='drive-http: DriveHttpFolderId is missing for batch media cache' }
+                exit 1
+            }
+            EmitLog -Disk 0 -Msg ("drive-http: downloading Image Ready package once to batch cache '{0}'" -f $batchDriveMediaCacheDir)
+            Invoke-LwDriveHttpMediaToDir -DestRoot $batchDriveMediaCacheDir -FolderId $folderId `
+                -Arch $wfUpper -Edition $winEdition -OnJsonLine {
+                param($line)
+                $t = [string]$line
+                if ($t.TrimStart().StartsWith('{')) { Write-Output $t }
+            }
+        } else {
+            EmitLog -Disk 0 -Msg ("drive-http: reusing complete batch media cache at '{0}'" -f $batchDriveMediaCacheDir)
+        }
+        $driveMediaPackageDir = $batchDriveMediaCacheDir
+        $isoDriveLetter = ($batchDriveMediaCacheDir.TrimEnd('\') + '\')
+        $useIsoMode = $true
+    }
+
     # Resolve the pre-split fast-copy set ONCE (ISO mode + Single layout only). '' when no
     # valid, matching staged set exists -> each disk job falls back to the on-the-fly split
     # (control flow + output byte-identical to before this feature). Never fatal.
@@ -4790,14 +4883,22 @@ try {
     # Never trust raw ISO LastWrite alone (UUP media often carries 2024-04-01).
     $imageBuildDate = ''
     $imageUpdatedUtc = ''
+    $installLcuKb = ''
+    $osBuildStamp = ''
     $setDirForStamp = $(if (-not [string]::IsNullOrWhiteSpace($PreSplitSetDir)) { $PreSplitSetDir } else { $driveMediaPackageDir })
-    if (-not [string]::IsNullOrWhiteSpace($PreSplitRoot) -and (Get-Command -Name Read-LWRemoteVersionSku -ErrorAction SilentlyContinue)) {
+    $remoteSkuRoot = $PreSplitRoot
+    if ([string]::IsNullOrWhiteSpace($remoteSkuRoot) -and -not [string]::IsNullOrWhiteSpace($driveMediaPackageDir)) {
+        try { $remoteSkuRoot = Split-Path -Parent $driveMediaPackageDir } catch { }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($remoteSkuRoot) -and (Get-Command -Name Read-LWRemoteVersionSku -ErrorAction SilentlyContinue)) {
         try {
-            $remoteSku = Read-LWRemoteVersionSku -PreSplitRoot $PreSplitRoot -Arch $wfUpper -Edition $winEdition
+            $remoteSku = Read-LWRemoteVersionSku -PreSplitRoot $remoteSkuRoot -Arch $wfUpper -Edition $winEdition
             if ($remoteSku) {
-                if (-not $imageVersion -and $remoteSku.imageVersion) { $imageVersion = [string]$remoteSku.imageVersion }
+                if ($remoteSku.imageVersion) { $imageVersion = [string]$remoteSku.imageVersion }
                 if ($remoteSku.imageBuildDate) { $imageBuildDate = [string]$remoteSku.imageBuildDate }
                 if ($remoteSku.updatedUtc) { $imageUpdatedUtc = [string]$remoteSku.updatedUtc }
+                if ($remoteSku.installLcuKb) { $installLcuKb = [string]$remoteSku.installLcuKb }
+                if ($remoteSku.osBuild) { $osBuildStamp = [string]$remoteSku.osBuild }
             }
         } catch { }
     }
@@ -4856,8 +4957,6 @@ try {
         EmitLog -Disk 0 -Msg ("WinPeUi ensure: {0}" -f $_.Exception.Message)
     }
 
-    $installLcuKb = ''
-    $osBuildStamp = ''
     $lcuRefreshSetDir = ''
     $lcuImageVersion = ''
     $lcuImageBuildDate = ''
@@ -4903,16 +5002,26 @@ try {
             }
         } catch { }
     }
-    if (-not $OverlayOnly -and -not [string]::IsNullOrWhiteSpace($PreSplitSetDir)) {
-        $lcuRefreshSetDir = ''
-        try {
-            $manPath = Join-Path $PreSplitSetDir 'presplit-manifest.json'
-            if (Test-Path -LiteralPath $manPath) {
-                $man = Get-Content -Raw -LiteralPath $manPath | ConvertFrom-Json
-                if ($man.installLcuKb) { $installLcuKb = [string]$man.installLcuKb }
-                if ($man.osBuild) { $osBuildStamp = [string]$man.osBuild }
-            }
-        } catch { }
+    if ($OverlayOnly -and -not [string]::IsNullOrWhiteSpace($batchLcuRefreshSetDir) -and
+        [string]::IsNullOrWhiteSpace($lcuRefreshSetDir)) {
+        $swmBatch = Join-Path $batchLcuRefreshSetDir 'sources\install.swm'
+        if (Test-Path -LiteralPath $swmBatch) {
+            $lcuRefreshSetDir = $batchLcuRefreshSetDir
+            EmitLog -Disk 0 -Msg ("lcu: Quick Update will reuse batch Drive cache '$lcuRefreshSetDir' when install refresh is needed")
+        }
+    }
+    if (-not $OverlayOnly -and (-not $installLcuKb -or -not $osBuildStamp)) {
+        $manDir = $(if (-not [string]::IsNullOrWhiteSpace($PreSplitSetDir)) { $PreSplitSetDir } else { $driveMediaPackageDir })
+        if (-not [string]::IsNullOrWhiteSpace($manDir)) {
+            try {
+                $manPath = Join-Path $manDir 'presplit-manifest.json'
+                if (Test-Path -LiteralPath $manPath) {
+                    $man = Get-Content -Raw -LiteralPath $manPath | ConvertFrom-Json
+                    if (-not $installLcuKb -and $man.installLcuKb) { $installLcuKb = [string]$man.installLcuKb }
+                    if (-not $osBuildStamp -and $man.osBuild) { $osBuildStamp = [string]$man.osBuild }
+                }
+            } catch { }
+        }
     }
     if ($OverlayOnly -and $lcuRefreshSetDir) {
         EmitLog -Disk 0 -Msg ("lcu: Quick Update can refresh install*.swm from '$lcuRefreshSetDir' ($installLcuKb)")
@@ -4968,6 +5077,7 @@ try {
                 ([bool]$DriveHttpDirect),
                 $DriveHttpFolderId,
                 $DriveHttpLibPath,
+                $(if (-not [string]::IsNullOrWhiteSpace($batchDriveMediaCacheDir)) { $batchDriveMediaCacheDir } else { $DriveMediaCacheDir }),
                 $script:LwWinPeUiCacheRoot,
                 $LcuLibPath,
                 $lcuRefreshSetDir,

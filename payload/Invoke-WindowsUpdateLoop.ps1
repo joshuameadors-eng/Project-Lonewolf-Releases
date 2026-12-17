@@ -1477,6 +1477,7 @@ function Write-FbLog {
     if ([string]::IsNullOrWhiteSpace($rid)) { $rid = 'unset' }
     $line = "[{0}] [{1}] [runId={2}] {3}" -f (Get-Date -Format 'HH:mm:ss'), $Level, $rid, $Message
     Write-Host $line
+    try { Write-FbSuperLog -Category 'loop' -Message $Message -Level $Level } catch {}
     try { [Console]::Out.Flush() } catch {}
     try { [Console]::Error.Flush() } catch {}
 }
@@ -2478,25 +2479,21 @@ function Invoke-FbEnsureMicrosoftEdge {
     return [bool](Test-Path -LiteralPath $exe)
 }
 
-# 2026.05.13.2200-fullscope-multipass-progress: engine/loop version-
-# skew check. Both files should carry the same version stamp on every
-# release. A mismatch means a partial hot-deploy (only one of the two
-# .ps1 files was overwritten on the live image), which usually causes
-# subtle behavior drift that's painful to debug in the field. Log a
-# loud WARN line so post-mortem can spot it; do NOT abort the loop -
-# this is a soft-fail diagnostic, not a hard gate.
+# Per-file versions in FirstBaseVersion.ps1 are independent (loop 1.0.x,
+# engine 1.0.y). Comparing them as if they must match is a false WARN
+# on every healthy boot. WARN only when the engine stamp is missing,
+# which means FirstBaseWuEngine.ps1 did not load.
 try {
     $loopVer   = $ScriptVersion
     $engineVer = ''
-    try { $engineVer = [string]$script:FbWuEngineVersion } catch { $engineVer = '<unset>' }
-    if ([string]::IsNullOrWhiteSpace($engineVer)) { $engineVer = '<empty>' }
-    if ($loopVer -ne $engineVer) {
-        Write-FbLog ("Engine/loop version skew: loop={0} engine={1}. This usually indicates a partial hot-deploy. Behavior may be unexpected." -f $loopVer, $engineVer) 'WARN'
+    try { $engineVer = [string]$script:FbWuEngineVersion } catch { $engineVer = '' }
+    if ([string]::IsNullOrWhiteSpace($engineVer) -or $engineVer -eq '<unset>' -or $engineVer -eq '<empty>') {
+        Write-FbLog ("Engine version stamp missing (loop={0}). FirstBaseWuEngine.ps1 did not load." -f $loopVer) 'WARN'
     } else {
-        Write-FbLog ("Engine/loop version match: {0}" -f $loopVer) 'INFO'
+        Write-FbLog ("Engine/loop versions (per-file): loop={0} engine={1}" -f $loopVer, $engineVer) 'INFO'
     }
 } catch {
-    Write-FbLog ("Engine/loop version-skew check threw: {0}" -f $_.Exception.Message) 'WARN'
+    Write-FbLog ("Engine/loop version check threw: {0}" -f $_.Exception.Message) 'WARN'
 }
 
 # 2026.05.13.2213j-multipass-and-dedup-and-buildmarker: prominent
@@ -3035,8 +3032,10 @@ function Save-State {
         #     FirstSeenBoot : int     # BootCount when first added
         #   }
         # Sentinel: $null = preserve the existing on-disk value.
-        # Only Invoke-FbBucketApply mutates this map; every other
-        # Save-State must preserve it.
+        # Invoke-FbBucketApply mutates this during update passes.
+        # Bug JJ (seal, immediately before sysprep) is the only other
+        # writer: it passes @() so sealed dumps do not keep Retry rows.
+        # Mid-cycle Save-State calls omit it and keep the queue.
         $WorkQueue = $null,
         # 2026.05.13.2200-fullscope-multipass-progress: count of
         # applicable updates from the most recent fresh
@@ -5211,6 +5210,13 @@ function Write-FbRebootTierLog {
         $line = "[{0}] [PID {1}] Tier={2}/7 Action='{3}' Reason='{4}'" -f `
             ([DateTimeOffset]::Now.ToString('o')), $PID, $Tier, $Action, $reasonStr
         Add-Content -Path $script:RebootTierLogPath -Value $line -ErrorAction SilentlyContinue
+        try {
+            Write-FbSuperLog -Category 'reboot-tier' -Message $line -Data @{
+                tier = $Tier
+                action = $Action
+                reason = $reasonStr
+            }
+        } catch {}
     } catch { }
 }
 
@@ -6149,12 +6155,9 @@ function Invoke-FbReboot {
     try { $lastReason = [string](Get-FbRebootReasonLabel) } catch { $lastReason = 'reason probe failed' }
     if ([string]::IsNullOrWhiteSpace($lastReason)) { $lastReason = 'no specific OS reboot signal detected' }
 
-    # Patient-reboot helper: tick the heartbeat + dashboard every 10s
-    # for $PhaseSeconds total, re-running the reason probe so the
-    # activity bar always carries the latest "why are we waiting"
-    # explanation. Returns the LAST reason string (used for the
-    # final exit message) so the operator can see what was holding
-    # the box up at the end of the wait.
+    # Patient-reboot helper: refresh splash STATUS every 1s so the
+    # restart timer does not jump in 10s steps. Reason probe / escalate
+    # still use wall-clock elapsed against PhaseSeconds.
     $waitTick = {
         param([string]$PhaseLabel, [int]$PhaseSeconds, [int]$EarlyEscalateSeconds)
         $elapsed = 0
@@ -6176,19 +6179,32 @@ function Invoke-FbReboot {
                 }
             } catch {}
             $cbsLock = $reasonNow -match '(?i)shutdown lock|CBS pending|RebootPending|RebootRequired flag'
+            # Stay on Rebooting for the whole patient ladder.
+            $uiPhase = 'Rebooting'
             if ($shutdownStarted) {
-                $uiPhase = 'Rebooting'
                 $msg = ("Restarting - shutdown in progress ({0}). [{1} elapsed {2}s / {3}s]" -f $shutdownEvidence, $PhaseLabel, $elapsed, $PhaseSeconds)
             } elseif ($cbsLock) {
-                $uiPhase = 'Waiting'
-                $msg = ("Waiting for Windows to settle. {0} [{1} elapsed {2}s / {3}s]" -f $reasonNow, $PhaseLabel, $elapsed, $PhaseSeconds)
+                $msg = ("Restarting - Windows settling. {0} [{1} elapsed {2}s / {3}s]" -f $reasonNow, $PhaseLabel, $elapsed, $PhaseSeconds)
             } else {
-                $uiPhase = 'Waiting'
-                $msg = ("Waiting for Windows to settle. {0} [{1} elapsed {2}s / {3}s]" -f $reasonNow, $PhaseLabel, $elapsed, $PhaseSeconds)
+                $msg = ("Restarting - Windows settling. {0} [{1} elapsed {2}s / {3}s]" -f $reasonNow, $PhaseLabel, $elapsed, $PhaseSeconds)
             }
             try { Set-UiPhase -Phase $uiPhase -Message $msg } catch {}
+            # SuperLog every 10s to avoid flooding jsonl during 1s UI ticks.
+            if (($elapsed % 10) -eq 0) {
+                try {
+                    Write-FbSuperLog -Category 'reboot' -Message $msg -Data @{
+                        phase = $uiPhase
+                        shutdownStarted = [bool]$shutdownStarted
+                        shutdownEvidence = $shutdownEvidence
+                        phaseLabel = $PhaseLabel
+                        elapsedSec = $elapsed
+                        phaseSeconds = $PhaseSeconds
+                        cbsLock = [bool]$cbsLock
+                    }
+                } catch {}
+                try { Write-FbLog $msg 'INFO' } catch {}
+            }
             try { Update-FbHeartbeat -Phase $uiPhase } catch {}
-            try { Write-FbLog $msg 'INFO' } catch {}
             # 4FVGN94-1330: Phase A sat 120s on CBS RebootPending with no
             # shutdown evidence, then Phase B sat another 60s. A new
             # shutdown.exe while one is already in progress aborts it, so
@@ -6197,8 +6213,8 @@ function Invoke-FbReboot {
                 try { Write-FbLog ("Invoke-FbReboot: {0} has no shutdown evidence after {1}s; escalating instead of waiting out {2}s." -f $PhaseLabel, $elapsed, $PhaseSeconds) 'WARN' } catch {}
                 break
             }
-            Start-Sleep -Seconds 10
-            $elapsed += 10
+            Start-Sleep -Seconds 1
+            $elapsed += 1
         }
     }
     $script:_FbPatientLastReason = $lastReason
@@ -7179,6 +7195,15 @@ function Save-UiState {
     } catch {
         try { Write-FbLog ("Save-UiState wu-status.json write failed after retries: {0}" -f $_.Exception.Message) 'WARN' } catch {}
     }
+    try {
+        $uiMsg = [string]$script:UiMessage
+        if ($uiMsg.Length -gt 400) { $uiMsg = $uiMsg.Substring(0, 400) }
+        Write-FbSuperLog -Category 'ui-phase' -Message ([string]$script:UiPhase) -Data @{
+            phase = [string]$script:UiPhase
+            boot = [string]$script:UiBootCount
+            message = $uiMsg
+        }
+    } catch {}
 }
 
 function Sync-FbUiRowsForPhase {
@@ -7654,7 +7679,10 @@ function Initialize-UiStateFromDisk {
         $obj = Get-Content -Path $StatusFile -Raw | ConvertFrom-Json
         $fbStatusThisBoot = [bool](Test-FbUiStatusFromThisBoot -StatusObject $obj)
         if (-not $fbStatusThisBoot) {
-            try { Write-FbLog 'Startup: keeping previous-boot update rows on the splash. This boot will rewrite their status.' 'INFO' } catch {}
+            $script:FbUiLoadedFromPriorBoot = $true
+            try { Write-FbLog 'Startup: previous-boot rows loaded. Terminal Completed/Done rows are dropped before this boot Checking pass.' 'INFO' } catch {}
+        } else {
+            $script:FbUiLoadedFromPriorBoot = $false
         }
         foreach ($u in @($obj.updates)) {
             if (-not $u) { continue }
@@ -9546,6 +9574,86 @@ function Clear-FbPendingRebootRegistryValues {
     }
 }
 
+function Clear-FbWuOnlyRebootRequired {
+    <#
+    .SYNOPSIS
+        Remove the Windows Update Auto Update\RebootRequired key when no
+        CBS servicing reboot key is present.
+    .DESCRIPTION
+        Test-FbWuRebootRequired probes the KEY, so clearing only its values
+        (Clear-FbPendingRebootRegistryValues) leaves the signal set. CBS
+        RebootPending / RebootInProgress / PackagesPending / PendingRequired
+        and PendingFileRenameOperations are never touched.
+        Returns $true when no CBS servicing key exists (WU key removed or
+        already absent). Returns $false when CBS servicing is still pending.
+    #>
+    param([string]$Context = '')
+    foreach ($leaf in @('RebootPending', 'RebootInProgress', 'PackagesPending', 'PendingRequired')) {
+        $cbsPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\$leaf"
+        try {
+            if (Test-Path -LiteralPath $cbsPath) {
+                Write-FbLog ("[{0}] CBS\{1} is present. Leaving Windows Update RebootRequired in place." -f $Context, $leaf) 'INFO'
+                return $false
+            }
+        } catch {}
+    }
+    $wuKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    try {
+        if (Test-Path -LiteralPath $wuKey) {
+            $names = @()
+            try { $names = @((Get-Item -LiteralPath $wuKey -ErrorAction SilentlyContinue).Property) } catch {}
+            Remove-Item -LiteralPath $wuKey -Recurse -Force -ErrorAction SilentlyContinue
+            Write-FbLog ("[{0}] Removed the Windows Update RebootRequired key ({1} value(s)); no CBS servicing reboot key is present." -f $Context, @($names | Where-Object { $_ }).Count) 'WARN'
+        }
+    } catch {
+        Write-FbLog ("[{0}] Removing the Windows Update RebootRequired key failed: {1}" -f $Context, $_.Exception.Message) 'WARN'
+    }
+    return $true
+}
+
+function Invoke-FbIterationCapFinalizeHygiene {
+    <#
+    .SYNOPSIS
+        Run before Complete-And-Exit when the loop finalizes at the reboot
+        iteration cap.
+    .DESCRIPTION
+        Dump 4FVGN94-0630: the cap finalized with WorkQueue=6 and driver
+        GUIDs under WU RebootRequired. STAGE 2 settle waited on that key,
+        wrote STUCK-DIAG-CBS-CLEANUP-INEFFECTIVE, and the splash showed
+        Pending=6 through seal.
+        Clears WU-only RebootRequired and persists an empty WorkQueue.
+        SuccessLedgerIds / GivenUpUpdateIds are left for Bug JJ.
+    #>
+    param([string]$Reason = '')
+    $script:FbIterationCapFinalize = $true
+    Write-FbLog ("Iteration cap finalize: {0}" -f $Reason) 'WARN'
+    [void](Clear-FbWuOnlyRebootRequired -Context 'iteration cap finalize')
+
+    try {
+        $capDisk = Load-State
+        $capQueueCount = @($capDisk.WorkQueue | Where-Object { $_ }).Count
+        if ($capQueueCount -gt 0) {
+            Save-State `
+                -EmptySweepCount   ([int]$capDisk.EmptySweepCount) `
+                -LastPass          'iteration-cap-finalize' `
+                -StartTime         ([string]$capDisk.StartTime) `
+                -FailureCount      ([int]$capDisk.FailureCount) `
+                -UpdateRetry       $capDisk.UpdateRetry `
+                -GivenUpUpdateIds  @($capDisk.GivenUpUpdateIds) `
+                -BootCountByKey    $capDisk.BootCountByKey `
+                -BootCount         ([int]$capDisk.BootCount) `
+                -ForceHiddenKeys   @($capDisk.ForceHiddenKeys) `
+                -RebootIterations  ([int]$capDisk.RebootIterations) `
+                -SysprepRetryCount ([int]$capDisk.SysprepRetryCount) `
+                -WorkQueue         @()
+            Write-FbLog ("Iteration cap finalize: {0} queued update(s) deferred to first user logon. Work queue cleared before OOBE handoff." -f $capQueueCount) 'WARN'
+        }
+    } catch {
+        Write-FbLog ("Iteration cap finalize: work queue clear threw: {0}" -f $_.Exception.Message) 'WARN'
+    }
+    $script:UiPendingUpdates = 0
+}
+
 # ----------------------------------------------------------------------------
 # REMOVED 2026.05.12.1030-no-cascade-final
 # ----------------------------------------------------------------------------
@@ -9690,13 +9798,16 @@ function Invoke-FbCbsCleanup {
     $cbsUi = 'Waiting'
     try {
         if ($script:FbCbsSettleUiPhase -eq 'Sealing') { $cbsUi = 'Sealing' }
+        elseif ($script:FbCbsSettleUiPhase -eq 'HardwareChecks') { $cbsUi = 'HardwareChecks' }
     } catch { $cbsUi = 'Waiting' }
     try { Set-FbDashboardLatchDiag -Stage 'cbs-cleanup' -Phase $cbsUi -Message ('CBS cleanup pre-pass: DISM /startcomponentcleanup running...') } catch {
         try {
             if ($cbsUi -eq 'Sealing') {
                 Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Windows is cleaning update files.'
+            } elseif ($cbsUi -eq 'HardwareChecks') {
+                Set-UiPhase -Phase 'HardwareChecks' -Message 'Hardware checks next. Windows is cleaning update files (DISM).'
             } else {
-                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is cleaning update files (DISM). Hardware checks start after this.'
+                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is cleaning update files (DISM).'
             }
         } catch {}
     }
@@ -9726,8 +9837,10 @@ function Invoke-FbCbsCleanup {
         try {
             if ($cbsUi -eq 'Sealing') {
                 Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Windows is verifying system files.'
+            } elseif ($cbsUi -eq 'HardwareChecks') {
+                Set-UiPhase -Phase 'HardwareChecks' -Message 'Hardware checks next. Windows is verifying system files (SFC).'
             } else {
-                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is verifying system files (SFC). Hardware checks start after this.'
+                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is verifying system files (SFC).'
             }
         } catch {}
     }
@@ -9755,8 +9868,10 @@ function Invoke-FbCbsCleanup {
         try {
             if ($cbsUi -eq 'Sealing') {
                 Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Windows is finishing update bookkeeping.'
+            } elseif ($cbsUi -eq 'HardwareChecks') {
+                Set-UiPhase -Phase 'HardwareChecks' -Message 'Hardware checks next. Windows is finishing update bookkeeping.'
             } else {
-                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is finishing update bookkeeping. Hardware checks start after this.'
+                Set-UiPhase -Phase 'Waiting' -Message 'Waiting: Windows is finishing update bookkeeping.'
             }
         } catch {}
     }
@@ -9980,8 +10095,8 @@ function Wait-FbPendingRebootCleared {
         [int]$ProbeIntervalSeconds = 5,   # 2258: reduced from 10s
         [string]$Context           = 'STAGE 2 pre-sysprep',
         # Splash phase while settling. STAGE 2 after YouTube/Settings uses
-        # Sealing so update cards and STATUS=Waiting do not come back.
-        [ValidateSet('Waiting', 'Sealing')]
+        # Sealing. Pre-hardware CBS settle uses HardwareChecks (not Waiting).
+        [ValidateSet('Waiting', 'Sealing', 'HardwareChecks')]
         [string]$UiPhase           = 'Waiting',
         # 2026.05.13.2200-fullscope-multipass-progress: when $true,
         # call Invoke-FbCbsCleanup (DISM /startcomponentcleanup +
@@ -10069,11 +10184,19 @@ function Wait-FbPendingRebootCleared {
     }
 
     $script:FbCbsSettleUiPhase = $UiPhase
-    $settlePhase = if ($UiPhase -eq 'Sealing') { 'Sealing' } else { 'Waiting' }
-    $settleMsg = if ($UiPhase -eq 'Sealing') {
-        ("Sealing. Waiting for Windows ({0}). {1}s / {2}s." -f $Context, $waited, $MaxWaitSeconds)
+    $settlePhase = if ($UiPhase -eq 'Sealing') {
+        'Sealing'
+    } elseif ($UiPhase -eq 'HardwareChecks' -or $Context -match '(?i)hardware') {
+        'HardwareChecks'
     } else {
-        ("Waiting for Windows to settle ({0}). {1}s / {2}s. Hardware checks start next." -f $Context, $waited, $MaxWaitSeconds)
+        'Waiting'
+    }
+    $settleMsg = if ($settlePhase -eq 'Sealing') {
+        ("Sealing. Waiting for Windows ({0}). {1}s / {2}s." -f $Context, $waited, $MaxWaitSeconds)
+    } elseif ($settlePhase -eq 'HardwareChecks') {
+        ("Hardware checks next. Windows settling ({0}). {1}s / {2}s." -f $Context, $waited, $MaxWaitSeconds)
+    } else {
+        ("Waiting for Windows to settle ({0}). {1}s / {2}s." -f $Context, $waited, $MaxWaitSeconds)
     }
     try {
         Set-FbDashboardLatchDiag -Stage 'pre-sysprep-settle' -Phase $settlePhase -Message ("STAGE 2: waiting for CBS to release pending-reboot signal (0/{0} clean probes; {1}s elapsed / {2}s budget)" -f $RequiredCleanProbes, $waited, $MaxWaitSeconds)
@@ -10537,6 +10660,19 @@ function Invoke-FbPreSysprepScrub {
     }
 
     & $writeScrubLog 'INFO' ("=== Invoke-FbPreSysprepScrub starting === scrubStateAndLogs={0} (2213t: STEP 4 ALWAYS scrubs .ps1/.cmd, ALWAYS preserves State/Logs); loopVersion={1}" -f $scrubStateAndLogs, $ScriptVersion)
+    try { Write-FbSuperLog -Category 'seal' -Message 'pre-sysprep scrub entry' -Data @{ scrubStateAndLogs = [string]$scrubStateAndLogs; loopVersion = [string]$ScriptVersion } } catch {}
+    # Production must not leave Super Logs on a sealed device. Destage keeps them for dumps.
+    try {
+        $script:FbSuperLogEnabled = $null
+        $fbKeepSuper = $false
+        if (Get-Command -Name Test-FbSuperLogEnabled -ErrorAction SilentlyContinue) {
+            $fbKeepSuper = [bool](Test-FbSuperLogEnabled)
+        }
+        if (-not $fbKeepSuper -and (Get-Command -Name Clear-FbSuperLogs -ErrorAction SilentlyContinue)) {
+            $n = [int](Clear-FbSuperLogs)
+            & $writeScrubLog 'INFO' ("Cleared {0} Super Log file(s) (release seal; SuperLog is destage-only)." -f $n)
+        }
+    } catch {}
     Write-FbLog ("Pre-OOBE scrub gate (2213r Bug NN + 2213t script-scrub): starting; scrubStateAndLogs={0} (legacy knob, irrelevant in 2213t); log={1}" -f $scrubStateAndLogs, $scrubLogPath) 'WARN'
 
     $splashOobeOverlayActive = $false
@@ -11193,16 +11329,10 @@ function Invoke-FbPreSysprepScrub {
         $FbRoot
         $FbProgramDataFirstBase
     )
-    $scriptScrubExtensions = @('.ps1', '.cmd', '.bat')
-    # Case-insensitive prefix exclusion. A file is preserved if its full
-    # path starts with any of these prefixes plus '\' (so an exact
-    # directory hit also matches its descendants but a sibling like
-    # 'StateAside' does not).
-    $preservePathPrefixes = @(
-        (Join-Path $FbRoot 'State')
-        (Join-Path $FbRoot 'Logs')
-        (Join-Path $FbProgramDataFirstBase 'Logs')
-    )
+    # Non-script files under State/ and Logs/ stay because they are not in
+    # this extension set. .ps1/.cmd under Logs are leftover setup scripts and
+    # must be deleted (operator: anything besides logs that we added leaves).
+    $scriptScrubExtensions = @('.ps1', '.cmd', '.bat', '.vbs')
 
     foreach ($root in $scriptScrubRoots) {
         if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) {
@@ -11221,21 +11351,6 @@ function Invoke-FbPreSysprepScrub {
             $ext = ''
             try { $ext = ([System.IO.Path]::GetExtension($file.FullName)).ToLowerInvariant() } catch {}
             if ($scriptScrubExtensions -notcontains $ext) { continue }
-            # Preserve if under State\ or Logs\ subtree.
-            $preserve = $false
-            foreach ($prefix in $preservePathPrefixes) {
-                if ([string]::IsNullOrEmpty($prefix)) { continue }
-                $prefixWithSep = $prefix.TrimEnd([char]92) + [char]92
-                if ($file.FullName.Equals($prefix, [System.StringComparison]::OrdinalIgnoreCase) -or
-                    $file.FullName.StartsWith($prefixWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $preserve = $true
-                    break
-                }
-            }
-            if ($preserve) {
-                & $writeScrubLog 'PRESERVE' ("STEP 4 preserve: {0} (under State/ or Logs/)" -f $file.FullName)
-                continue
-            }
             if ($splashOobeOverlayActive) {
                 $leaf = ''
                 try { $leaf = [string]$file.Name } catch { $leaf = '' }
@@ -11523,17 +11638,6 @@ function Invoke-FbPreSysprepScrub {
             $vext = ''
             try { $vext = ([System.IO.Path]::GetExtension($vfile.FullName)).ToLowerInvariant() } catch {}
             if ($scriptScrubExtensions -notcontains $vext) { continue }
-            # Skip files in State/ or Logs/ subtree (intentionally preserved).
-            $skip = $false
-            foreach ($prefix in $preservePathPrefixes) {
-                if ([string]::IsNullOrEmpty($prefix)) { continue }
-                $prefixWithSep = $prefix.TrimEnd([char]92) + [char]92
-                if ($vfile.FullName.Equals($prefix, [System.StringComparison]::OrdinalIgnoreCase) -or
-                    $vfile.FullName.StartsWith($prefixWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $skip = $true; break
-                }
-            }
-            if ($skip) { continue }
             # NOTE (fb-dump-final-1134): skip files intentionally preserved by STEP 4 OOBE overlay.
             if ($overlayPreservedLeafSet.Count -gt 0) {
                 $vleaf = ''
@@ -11966,6 +12070,7 @@ function Copy-FbOobeOperatorProgramDataKit {
         'FirstBaseHardwareCheck.ps1'
         'Install-FbMicrosoftEdge.ps1'
         'FirstBaseHandoffSplash.ps1'
+        'Lonewolf.cfg'
     )
     foreach ($leaf in $manualTriageLeaves) {
         $src = Resolve-FbOobeKitScriptSource -Leaf $leaf
@@ -12269,16 +12374,61 @@ if (-not (Test-Path -LiteralPath $shutdown)) {
     Write-FbDetachedFirmwareRebootLog '2234: shutdown.exe missing.' 'ERROR'
     exit 1
 }
+$armed = $false
+try {
+    if (-not ([System.Management.Automation.PSTypeName]'FbDetachedEfiBoot').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class FbDetachedEfiBoot {
+    const uint SE_PRIVILEGE_ENABLED = 0x2;
+    const uint TOKEN_ADJUST_PRIVILEGES = 0x20;
+    const uint TOKEN_QUERY = 0x8;
+    [StructLayout(LayoutKind.Sequential)] struct LUID { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct LA { public LUID Luid; public uint Attr; }
+    [StructLayout(LayoutKind.Sequential)] struct TP { public uint Count; public LA Priv; }
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string sys, string name, out LUID luid);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool dis, ref TP tp, uint len, IntPtr prev, IntPtr ret);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern bool SetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern uint GetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    public static bool Arm() {
+        IntPtr tok;
+        if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out tok)) return false;
+        LUID luid;
+        if (!LookupPrivilegeValue(null, "SeSystemEnvironmentPrivilege", out luid)) return false;
+        TP tp = new TP();
+        tp.Count = 1;
+        tp.Priv.Luid = luid;
+        tp.Priv.Attr = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+        byte[] cur = new byte[8];
+        uint n = GetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+        if (n == 0) { for (int i = 0; i < 8; i++) cur[i] = 0; }
+        cur[0] = (byte)(cur[0] | 0x01);
+        return SetFirmwareEnvironmentVariableW("OsIndications", "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}", cur, 8);
+    }
+}
+"@
+    }
+    $armed = [bool][FbDetachedEfiBoot]::Arm()
+} catch { $armed = $false }
+Write-FbDetachedFirmwareRebootLog ("OsIndications armed={0}" -f $armed) 'INFO'
 try {
     Write-FbDetachedFirmwareRebootLog '2234: shutdown.exe /r /fw /t 15' 'INFO'
     $p = Start-Process -FilePath $shutdown -ArgumentList @('/r', '/fw', '/t', '15', '/c', 'FirstBase: post-sysprep firmware reboot (detached).') -WindowStyle Hidden -PassThru -Wait -ErrorAction Stop
     $ec = if ($null -ne $p) { $p.ExitCode } else { -1 }
     Write-FbDetachedFirmwareRebootLog ("2234: /r /fw exit {0}" -f $ec) 'INFO'
-    if ($ec -ne 0) {
-        Write-FbDetachedFirmwareRebootLog '2234: fallback shutdown /r /t 15 /f' 'WARN'
-        Start-Process -FilePath $shutdown -ArgumentList @('/r', '/t', '15', '/f') -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+    if ($ec -eq 0) { exit 0 }
+    if ($armed) {
+        Write-FbDetachedFirmwareRebootLog '2234: /fw failed; OsIndications set; shutdown /r (firmware setup).' 'WARN'
+        Start-Process -FilePath $shutdown -ArgumentList @('/r', '/t', '15', '/f', '/c', 'FirstBase: reboot with OsIndications firmware bit.') -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+        exit 0
     }
-    exit 0
+    Write-FbDetachedFirmwareRebootLog '2234: /fw failed and OsIndications not set. Not issuing a normal reboot.' 'ERROR'
+    exit 1
 } catch {
     Write-FbDetachedFirmwareRebootLog ("2234: shutdown threw: {0}" -f $_.Exception.Message) 'ERROR'
     exit 1
@@ -12555,14 +12705,13 @@ function Register-FbFinalShipReaper {
              (.flag/.mode), and wu-status/wu-state are kept. Retries until
              a bounded cap, then self-deletes.
 
-          2. Cleanup-only C:\Windows\Setup\Scripts\SetupComplete.cmd -
-             runs at the NEXT boot's specialize pass as SYSTEM with no UI,
-             BEFORE the customer/operator ever sees OOBE. Survives a HARD
-             POWER-OFF (it is on disk and generalize does not touch
-             \Windows\Setup\Scripts). It performs the same reap and
-             self-deletes. It ONLY reaps - it never re-arms the loop (the
-             full FirstBase payload is already gone), so the 2213t "third
-             fence against post-sysprep re-arming" is not defeated.
+          2. Durable next-boot backstop: C:\Windows\Setup\Scripts\FbShipReaper.cmd
+             plus ONSTART task FirstBase\ShipReaper. Survives hard power-off
+             (Scripts folder + task XML). Must NOT use SetupComplete.cmd:
+             OEM client Pro (dump 4FVGN94-1041) logs "Not allowed to run the
+             Setupcomplete.cmd", so a SetupComplete backstop never runs, never
+             self-deletes, and fb-im correctly fails READY. FbShipReaper only
+             reaps (never re-arms the loop).
 
         PRESERVED (customer-needed) - deliberately NOT touched:
           - HKLM RunOnce OpenWindowsActivationSettingsOnce (2213v activation).
@@ -12571,6 +12720,7 @@ function Register-FbFinalShipReaper {
         FirstBase\* scheduled tasks are removed.
     #>
     $reapLines = @(
+        'del /f /q "C:\Windows\Setup\Scripts\SetupComplete.cmd" >nul 2>nul'
         'del /f /q "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\FirstBaseOobeSoundAtLogon.vbs" >nul 2>nul'
         'reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OpenWindowsSoundSettingsDeferredLogon /f >nul 2>nul'
         'reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v OpenWindowsSoundSettingsDeferredOnce /f >nul 2>nul'
@@ -12597,9 +12747,12 @@ function Register-FbFinalShipReaper {
         'for /r "C:\ProgramData\FirstBase" %%F in (*.cmd) do del /f /q "%%F" >nul 2>nul'
         'for /r "C:\ProgramData\FirstBase" %%F in (*.bat) do del /f /q "%%F" >nul 2>nul'
     )
+    # Not in shared reapLines: Temp bench reaper must leave FbShipReaper.cmd +
+    # FirstBase\ShipReaper armed for hard power-off. Only the ONSTART backstop
+    # removes its own task/file after it has run.
 
     $buildReaperCmd = {
-        param([int]$InitialWaitSec, [int]$MaxTries, [string]$Tag)
+        param([int]$InitialWaitSec, [int]$MaxTries, [string]$Tag, [switch]$SelfRemoveShipTask)
         $lines = New-Object System.Collections.Generic.List[string]
         $lines.Add('@echo off') | Out-Null
         $lines.Add('setlocal enableextensions') | Out-Null
@@ -12616,6 +12769,9 @@ function Register-FbFinalShipReaper {
         $lines.Add('timeout /t 3 /nobreak >nul 2>nul') | Out-Null
         $lines.Add('goto fbreap') | Out-Null
         $lines.Add(':fbdone') | Out-Null
+        if ($SelfRemoveShipTask) {
+            $lines.Add('schtasks /Delete /TN "FirstBase\ShipReaper" /F >nul 2>nul') | Out-Null
+        }
         $lines.Add('(goto) 2>nul & del "%~f0"') | Out-Null
         return ,$lines.ToArray()
     }
@@ -12625,26 +12781,38 @@ function Register-FbFinalShipReaper {
         $tempBase = $env:TEMP
         if ([string]::IsNullOrWhiteSpace($tempBase)) { $tempBase = 'C:\Windows\Temp' }
         $detachedPath = Join-Path $tempBase 'FbFinalReaper.cmd'
-        $detachedBody = & $buildReaperCmd 12 60 'detached bench reaper (device powered through generalize)'
+        $detachedBody = & $buildReaperCmd -InitialWaitSec 12 -MaxTries 60 -Tag 'detached bench reaper (device powered through generalize)'
         [System.IO.File]::WriteAllLines($detachedPath, $detachedBody, [System.Text.Encoding]::ASCII)
         Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', $detachedPath) -WindowStyle Hidden -ErrorAction Stop | Out-Null
         Write-FbLog ("5.0.42 ship reaper: spawned detached bench reaper {0} (waits 12s, retry-loops script-only scrub of both FirstBase trees + triggers, keeps logs/markers, self-deletes)." -f $detachedPath) 'INFO'
     } catch {
-        Write-FbLog ("5.0.42 ship reaper: detached bench reaper arm threw (non-blocking; SetupComplete backstop still covers): {0}" -f $_.Exception.Message) 'WARN'
+        Write-FbLog ("5.0.42 ship reaper: detached bench reaper arm threw (non-blocking; FbShipReaper ONSTART backstop still covers): {0}" -f $_.Exception.Message) 'WARN'
     }
 
-    # Reaper 2: cleanup-only SetupComplete.cmd backstop (runs next-boot specialize; survives hard power-off).
+    # Reaper 2: FbShipReaper.cmd + ONSTART (not SetupComplete.cmd — OEM Pro blocks it).
     try {
         $scriptsDir = 'C:\Windows\Setup\Scripts'
         if (-not (Test-Path -LiteralPath $scriptsDir)) {
             New-Item -ItemType Directory -Path $scriptsDir -Force -ErrorAction SilentlyContinue | Out-Null
         }
-        $setupCompleteReaper = Join-Path $scriptsDir 'SetupComplete.cmd'
-        $backstopBody = & $buildReaperCmd 0 10 'next-boot specialize backstop reaper (cleanup only; does NOT re-arm FirstBase)'
-        [System.IO.File]::WriteAllLines($setupCompleteReaper, $backstopBody, [System.Text.Encoding]::ASCII)
-        Write-FbLog ("5.0.42 ship reaper: wrote cleanup-only SetupComplete.cmd backstop {0} (next-boot specialize script-only reap of both FirstBase trees + triggers, keeps logs/markers, then self-deletes; reap-only, no re-arm)." -f $setupCompleteReaper) 'INFO'
+        # Never leave SetupComplete.cmd as our backstop (fb-im fail + OEM skip).
+        $legacySetupComplete = Join-Path $scriptsDir 'SetupComplete.cmd'
+        if (Test-Path -LiteralPath $legacySetupComplete) {
+            Remove-Item -LiteralPath $legacySetupComplete -Force -ErrorAction SilentlyContinue
+        }
+        $shipReaperPath = Join-Path $scriptsDir 'FbShipReaper.cmd'
+        $backstopBody = & $buildReaperCmd -InitialWaitSec 0 -MaxTries 10 -Tag 'next-boot ONSTART backstop reaper (cleanup only; does NOT re-arm FirstBase)' -SelfRemoveShipTask
+        [System.IO.File]::WriteAllLines($shipReaperPath, $backstopBody, [System.Text.Encoding]::ASCII)
+        $tr = ('cmd.exe /c "{0}"' -f $shipReaperPath)
+        try { $null = & schtasks.exe /Delete /TN 'FirstBase\ShipReaper' /F 2>&1 } catch {}
+        $null = & schtasks.exe /Create /TN 'FirstBase\ShipReaper' /TR $tr /SC ONSTART /RU SYSTEM /RL HIGHEST /F 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-FbLog ("5.0.42 ship reaper: FirstBase\ShipReaper ONSTART create exit={0}; FbShipReaper.cmd is on disk for manual/bench cover." -f $LASTEXITCODE) 'WARN'
+        } else {
+            Write-FbLog ("5.0.42 ship reaper: wrote {0} and armed FirstBase\ShipReaper ONSTART (OEM-safe; not SetupComplete.cmd)." -f $shipReaperPath) 'INFO'
+        }
     } catch {
-        Write-FbLog ("5.0.42 ship reaper: SetupComplete.cmd backstop write threw (non-blocking; detached reaper still covers bench path): {0}" -f $_.Exception.Message) 'WARN'
+        Write-FbLog ("5.0.42 ship reaper: FbShipReaper backstop arm threw (non-blocking; detached reaper still covers bench path): {0}" -f $_.Exception.Message) 'WARN'
     }
 }
 
@@ -12691,6 +12859,7 @@ function Invoke-SysprepToOobe {
     )
 
     Write-FbLog $Reason 'INFO'
+    try { Write-FbSuperLog -Category 'seal' -Message 'sysprep entry' -Data @{ reason = $Reason; powerAction = $PowerAction } } catch {}
     if ($PowerAction -eq 'Firmware') {
         Set-UiPhase -Phase 'Sealing' -Message 'Sealing. Opening firmware setup.'
     } else {
@@ -12850,9 +13019,9 @@ function Invoke-SysprepToOobe {
         # success-path teardown loses the race with sysprep's async
         # generalize+shutdown (the loop is killed mid-cleanup, WU log:
         # "The pipeline has been stopped"), so both FirstBase trees +
-        # triggers shipped. The reaper (detached bench cmd + a cleanup-only
-        # next-boot SetupComplete.cmd backstop that survives a hard
-        # power-off) guarantees the shipped device is clean regardless of
+        # triggers shipped. The reaper (detached bench cmd + FbShipReaper
+        # ONSTART backstop that survives a hard power-off; not SetupComplete.cmd
+        # on OEM Pro) guarantees the shipped device is clean regardless of
         # when we are killed. Customer activation RunOnce + normal OOBE are
         # preserved. See Register-FbFinalShipReaper.
         try {
@@ -13955,10 +14124,15 @@ function Invoke-FbLaunchOperatorGateInteractive {
         [Parameter(Mandatory)][string]$GateScript,
         [Parameter(Mandatory)][string]$ClosedMarker,
         [string]$SettingsUri = 'ms-settings:sound',
-        [switch]$YouTubePass
+        [switch]$YouTubePass,
+        [string]$YouTubeUrl = ''
     )
     $argTail = if ($YouTubePass) {
-        ('-GateOnly -YouTubePass -ClosedMarker "{0}"' -f $ClosedMarker)
+        if (-not [string]::IsNullOrWhiteSpace($YouTubeUrl)) {
+            ('-GateOnly -YouTubePass -YouTubeUrl "{0}" -ClosedMarker "{1}"' -f $YouTubeUrl, $ClosedMarker)
+        } else {
+            ('-GateOnly -YouTubePass -ClosedMarker "{0}"' -f $ClosedMarker)
+        }
     } else {
         ('-GateOnly -SettingsUri "{0}" -ClosedMarker "{1}"' -f $SettingsUri, $ClosedMarker)
     }
@@ -14031,7 +14205,10 @@ function Invoke-FbOperatorSettingsGateInSession {
         # WindowAcquireSec(180) + WindowCloseWaitSec(1800) = 1980s so the marker lands before this backstop.
         [int]$CloseTimeoutSec = 2100,
         [string]$SettingsUri = 'ms-settings:sound',
-        [switch]$YouTubePass
+        [switch]$YouTubePass,
+        [string]$YouTubeUrl = '',
+        # Fail video: walk-away / close-timeout may proceed to the seal hold. Pass must not.
+        [switch]$AllowCloseTimeout
     )
     $gateScript = Join-Path $FbProgramDataFirstBase 'FirstBaseOpenSettingsAndFinish.ps1'
     if (-not (Test-Path -LiteralPath $gateScript)) { $gateScript = Join-Path $FbRoot 'FirstBaseOpenSettingsAndFinish.ps1' }
@@ -14048,7 +14225,7 @@ function Invoke-FbOperatorSettingsGateInSession {
 
     $launchOperatorGate = {
         try {
-            [void](Invoke-FbLaunchOperatorGateInteractive -GateScript $gateScript -ClosedMarker $closedMarker -SettingsUri $SettingsUri -YouTubePass:$YouTubePass)
+            [void](Invoke-FbLaunchOperatorGateInteractive -GateScript $gateScript -ClosedMarker $closedMarker -SettingsUri $SettingsUri -YouTubePass:$YouTubePass -YouTubeUrl $YouTubeUrl)
         } catch {
             Write-FbLog ("5038: operator gate launch threw: {0}" -f $_.Exception.Message) 'WARN'
         }
@@ -14108,6 +14285,7 @@ function Invoke-FbOperatorSettingsGateInSession {
             if ($reason -match 'reason=([^\s]+)') { $parsed = $Matches[1] }
             elseif ($reason -match 'browser-missing') { $parsed = 'browser-missing' }
             $ignoreMarker = ($parsed -eq 'close-timeout' -or $parsed -eq 'close-timeout-fallback')
+            if ($AllowCloseTimeout -and $ignoreMarker) { $ignoreMarker = $false }
             if ((-not $YouTubePass) -and ($parsed -eq 'window-never-appeared')) { $ignoreMarker = $true }
             if ($ignoreMarker) {
                 Write-FbLog ('5.4.8: operator gate marker is not a real close (reason={0}). Device stays on. Relaunching the interactive gate.' -f $parsed) 'WARN'
@@ -14494,8 +14672,8 @@ function Get-FbAuditSplashCopy {
     switch ($Name) {
         'preparing-handoff' {
             @{
-                Phase   = 'Waiting'
-                Message = 'Updates are complete. Waiting for Windows to settle, then hardware checks start. This can take several minutes.'
+                Phase   = 'HardwareChecks'
+                Message = 'Updates are complete. Windows is settling, then hardware checks start.'
             }
         }
         'restart-for-checks' {
@@ -14542,8 +14720,8 @@ function Get-FbAuditSplashCopy {
         }
         default {
             @{
-                Phase   = 'Waiting'
-                Message = 'Updates are complete. Waiting, then hardware checks start.'
+                Phase   = 'HardwareChecks'
+                Message = 'Updates are complete. Windows is settling, then hardware checks start.'
             }
         }
     }
@@ -14660,6 +14838,57 @@ function Invoke-FbHardwareGateChecks {
     return [pscustomobject]@{ Passed = $false; Summary = 'no-result'; Failed = @('sound', 'camera', 'wifi', 'pnp') }
 }
 
+function Get-FbLonewolfConfig {
+    foreach ($p in @(
+        'C:\ProgramData\FirstBase\Lonewolf.cfg'
+        'C:\Windows\Setup\FirstBase\Lonewolf.cfg'
+    )) {
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        try {
+            $raw = Get-Content -LiteralPath $p -Raw -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+            return ($raw | ConvertFrom-Json)
+        } catch {}
+    }
+    return $null
+}
+
+function Select-FbHardwareGateVideoUrl {
+    param(
+        [ValidateSet('Pass','Fail')][string]$Outcome,
+        [string]$DefaultUrl
+    )
+    $cfg = Get-FbLonewolfConfig
+    $node = $null
+    try {
+        if ($cfg -and $cfg.hardwareGate) {
+            if ($Outcome -eq 'Pass') { $node = $cfg.hardwareGate.pass } else { $node = $cfg.hardwareGate.fail }
+        }
+    } catch {}
+    $ids = New-Object System.Collections.Generic.List[string]
+    if ($node -and $node.videos) {
+        foreach ($v in @($node.videos)) {
+            $s = [string]$v
+            $id = ''
+            if ($s -match '(?:v=|youtu\.be/|embed/|shorts/)([A-Za-z0-9_-]{6,})') { $id = $Matches[1] }
+            elseif ($s -match '^[A-Za-z0-9_-]{6,15}$') { $id = $s }
+            if ($id -and -not $ids.Contains($id)) { [void]$ids.Add($id) }
+        }
+    }
+    if ($ids.Count -eq 0) { return $DefaultUrl }
+    $random = $false
+    try {
+        if ($node.PSObject.Properties.Name -contains 'randomPick') { $random = [bool]$node.randomPick }
+        elseif ($node.PSObject.Properties.Name -contains 'randompick') { $random = [bool]$node.randompick }
+        elseif ([string]$node.pick -match '(?i)^random$') { $random = $true }
+    } catch {}
+    $pick = $ids[0]
+    if ($random -and $ids.Count -gt 1) {
+        $pick = $ids[(Get-Random -Minimum 0 -Maximum $ids.Count)]
+    }
+    return ('https://www.youtube.com/watch?v={0}' -f $pick)
+}
+
 function Invoke-FbHardwareGateOperatorStep {
     <#
     .SYNOPSIS
@@ -14680,8 +14909,8 @@ function Invoke-FbHardwareGateOperatorStep {
         # FirstBaseHardwareCheck.ps1. Probes must still run; seal/sysprep
         # (not this gate) owns the pending reboot.
         Write-FbLog 'Hardware gate: OS still reports pending reboot (CBS/WU). Waiting briefly, then running probes anyway — do not skip FirstBaseHardwareCheck after WU complete.' 'WARN'
-        try { Set-UiPhase -Phase 'Waiting' -Message 'Waiting for Windows to settle, then hardware checks start. This can take a minute.' } catch {}
-        try { [void](Wait-FbPendingRebootCleared -Context 'hardware-gate' -RunCbsCleanupFirst $false -MaxWaitSeconds 15 -AdaptiveBudget $false) } catch {}
+        try { Set-UiPhase -Phase 'HardwareChecks' -Message 'Windows is settling, then hardware checks start.' } catch {}
+        try { [void](Wait-FbPendingRebootCleared -Context 'hardware-gate' -RunCbsCleanupFirst $false -MaxWaitSeconds 15 -AdaptiveBudget $false -UiPhase HardwareChecks) } catch {}
     }
 
     try { Start-FbHandoffSplashIndicator -Phase 'running-checks' -AutoCloseSeconds 60 } catch {}
@@ -14754,11 +14983,13 @@ function Invoke-FbHardwareGateOperatorStep {
         # manual seal in fb-im. Device stays on.
         $script:FbHardwareGateFailed = $false
         Write-FbLog 'Hardware gate: probes PASSED; operator confirmation did not complete. FAIL marker not written. Manual seal is available in fb-im. Device stays on.' 'WARN'
+        try { Write-FbSuperLog -Category 'hardware-gate' -Message 'hardware gate PASS incomplete' } catch {}
         try { Set-UiPhase -Phase 'HardwarePass' -Message 'Hardware passed. Seal the device from fb-im when you are ready.' } catch {}
         return $false
     }
 
     $script:FbHardwareGateFailed = $true
+    try { Write-FbSuperLog -Category 'hardware-gate' -Message 'hardware gate FAIL' -Data @{ summary = $(if ($hw) { [string]$hw.Summary } else { '' }) } } catch {}
     $failHoldMarker = Join-Path $FbProgramDataFirstBase '.hardware-gate-fail-hold'
     try {
         Set-Content -LiteralPath $failMarker -Value ('hardware-gate FAIL at {0} summary={1}' -f (Get-Date -Format 'o'), $(if ($hw) { [string]$hw.Summary } else { 'unknown' })) -Encoding ascii -Force
@@ -14797,13 +15028,41 @@ function Invoke-FbHardwareGateOperatorStep {
     $failMsg = if ($failLines.Count -gt 0) { ($failLines -join ' | ') } else { 'Hardware checks failed.' }
     try { Start-FbHandoffSplashIndicator -Phase 'checks-fail' -AutoCloseSeconds 8 } catch {}
     Start-Sleep -Seconds 2
+    try { Set-UiPhase -Phase 'OperatorGate' -Message 'Hardware failed. Opening video. Close it when you are done.' } catch {}
+    Stop-FbHandoffSplashIndicator
+    try { $null = Invoke-FbEnsureMicrosoftEdge -AllowDownload } catch {
+        Write-FbLog ("Hardware gate FAIL: Edge ensure threw: {0}" -f $_.Exception.Message) 'WARN'
+    }
+    $failYtUrl = 'https://www.youtube.com/watch?v=gX3Vv_97vzI'
+    $failCloseSec = 900
+    try {
+        if (Get-Command -Name Select-FbHardwareGateVideoUrl -ErrorAction SilentlyContinue) {
+            $pickedFail = [string](Select-FbHardwareGateVideoUrl -Outcome Fail -DefaultUrl $failYtUrl)
+            if (-not [string]::IsNullOrWhiteSpace($pickedFail)) { $failYtUrl = $pickedFail }
+        }
+        $failCfg = $null
+        if (Get-Command -Name Get-FbLonewolfConfig -ErrorAction SilentlyContinue) { $failCfg = Get-FbLonewolfConfig }
+        if ($failCfg -and $failCfg.hardwareGate -and $failCfg.hardwareGate.fail -and $failCfg.hardwareGate.fail.allowCloseTimeoutSec) {
+            $failCloseSec = [int]$failCfg.hardwareGate.fail.allowCloseTimeoutSec
+            if ($failCloseSec -lt 60) { $failCloseSec = 900 }
+        }
+    } catch {}
+    $failYt = $null
+    try {
+        # Fail video is informational. Close or walk-away timeout both continue to Restart hold.
+        $failYt = Invoke-FbOperatorSettingsGateInSession -YouTubePass -YouTubeUrl $failYtUrl -AllowCloseTimeout -CloseTimeoutSec $failCloseSec
+    } catch {
+        Write-FbLog ("Hardware gate FAIL YouTube gate threw: {0}" -f $_.Exception.Message) 'ERROR'
+    }
+    $failYtReason = ''
+    try { $failYtReason = [string]$failYt.Reason } catch { $failYtReason = '' }
+    Write-FbLog ("Hardware gate FAIL: video gate finished reason={0}. {1}" -f $failYtReason, $failMsg) 'ERROR'
     try { Set-UiPhase -Phase 'HardwareFail' -Message ('Hardware failed. {0}' -f $failMsg) } catch {}
     try {
         Set-Content -LiteralPath $failHoldMarker -Value ('hold at {0} {1}' -f (Get-Date -Format 'o'), $failMsg) -Encoding ascii -Force
     } catch {}
-    Stop-FbHandoffSplashIndicator
     $script:FbHardwareGateAwaitingOperator = $true
-    Write-FbLog ("Hardware gate FAIL: holding at splash (no Settings, no seal). {0}" -f $failMsg) 'ERROR'
+    Write-FbLog ("Hardware gate FAIL: holding at splash for Restart / Restart to UEFI (no auto-seal). {0}" -f $failMsg) 'ERROR'
     return $false
 }
 
@@ -14822,6 +15081,9 @@ function Invoke-FbStopForHardwareGate {
             $script:FbHardwareFailSealToUefi = $true
             try { Remove-Item -LiteralPath $uefiSeal -Force -ErrorAction SilentlyContinue } catch {}
         }
+        try {
+            Set-Content -LiteralPath (Get-FbHardwareGateCompletePath) -Value ('hardware-gate FAIL seal-requested at {0}' -f (Get-Date -Format 'o')) -Encoding ascii -Force
+        } catch {}
         if ($script:FbHardwareFailSealToUefi) {
             Write-FbLog 'Hardware fail Restart to UEFI: seal was already requested. Skipping another probe pass, then seal and open firmware setup.' 'WARN'
         } else {
@@ -14862,6 +15124,9 @@ function Invoke-FbStopForHardwareGate {
             $script:FbHardwareFailSealToUefi = $true
             try { Remove-Item -LiteralPath $uefiSeal -Force -ErrorAction SilentlyContinue } catch {}
         }
+        try {
+            Set-Content -LiteralPath (Get-FbHardwareGateCompletePath) -Value ('hardware-gate FAIL seal-requested at {0}' -f (Get-Date -Format 'o')) -Encoding ascii -Force
+        } catch {}
         if ($script:FbHardwareFailSealToUefi) {
             Write-FbLog 'Hardware fail Restart to UEFI: seal requested. Continuing to sysprep /oobe, then firmware setup (not customer OOBE).' 'WARN'
             try { Set-UiPhase -Phase 'Sealing' -Message 'Hardware failed. Sealing and opening firmware setup.' } catch {}
@@ -15972,21 +16237,18 @@ function Invoke-FbOobeHandoff {
         exit 0
     }
 
-    # Step 1: truthful splash - updates are done; wait / hardware is next.
-    # Do not leave phase=Completed or Rebooting on screen during CBS wait.
-    $handoffMsg = 'Updates are complete. Waiting for Windows to settle, then hardware checks start. This can take several minutes.'
-    Set-UiPhase -Phase 'Waiting' -Message $handoffMsg
-    Update-FbHeartbeat -Phase 'Waiting'
+    # Step 1: updates are done; hardware is next. Use HardwareChecks so
+    # STATUS is not Waiting during the pre-gate CBS settle.
+    $handoffMsg = 'Updates are complete. Windows is settling, then hardware checks start.'
+    Set-UiPhase -Phase 'HardwareChecks' -Message $handoffMsg
+    Update-FbHeartbeat -Phase 'HardwareChecks'
 
     # Do not paint every row Completed here. A later boot was showing
     # unfinished updates as done because this relabel ran before the next scan.
 
-    # Step 3: also surface the explicit activity bar text per the
-    # 2026-05-11 1145 spec (the user's request: the device IS done
-    # updating, just couldn't reboot - make that unmissable).
-    $activityMsg = 'Updates are complete. Waiting for Windows to settle, then hardware checks start.'
-    Set-UiPhase -Phase 'Waiting' -Message $activityMsg
-    Update-FbHeartbeat -Phase 'Waiting'
+    $activityMsg = 'Updates are complete. Windows is settling, then hardware checks start.'
+    Set-UiPhase -Phase 'HardwareChecks' -Message $activityMsg
+    Update-FbHeartbeat -Phase 'HardwareChecks'
 
     # Step 4: respect the sysprep retry cap. Invoke-SysprepToOobe
     # increments and persists SysprepRetryCount internally; here
@@ -16052,6 +16314,22 @@ function Invoke-FbOobeHandoff {
     if (-not $sysprepAtCap) {
         Write-FbLog 'OOBE handoff (STAGE 2): starting pre-sysprep CBS-settle wait before invoking Sysprep.exe.' 'WARN'
         $cbsSettled = $false
+        # Iteration-cap finalize: driver GUIDs under WU RebootRequired alone
+        # must not hold the hardware-gate or settle wait (dump 4FVGN94-0630).
+        # The STAGE 1 gate scan can re-create the key, so clear it again here.
+        $fbCapSealForWuOnly = $false
+        try { $fbCapSealForWuOnly = [bool]$script:FbIterationCapFinalize } catch { $fbCapSealForWuOnly = $false }
+        if (-not $fbCapSealForWuOnly) {
+            try {
+                $fbCapDisk = Load-State
+                $fbCapSealForWuOnly = ([bool]$fbCapDisk.InstallsCompleted -and
+                    ([int]$fbCapDisk.RebootIterations -ge $MaxRebootIterations) -and
+                    (@($fbCapDisk.WorkQueue | Where-Object { $_ }).Count -eq 0))
+            } catch { $fbCapSealForWuOnly = $false }
+        }
+        if ($fbCapSealForWuOnly) {
+            [void](Clear-FbWuOnlyRebootRequired -Context 'STAGE 2 iteration cap')
+        }
         if (Invoke-FbStopForHardwareGate) {
             Write-FbLog 'Hardware gate is still open. Not restarting for the Windows Update reboot flag and not sealing.' 'WARN'
             try { Stop-Transcript | Out-Null } catch {}
@@ -16067,36 +16345,31 @@ function Invoke-FbOobeHandoff {
             $cbsSettled = $false
         }
 
-        if (-not $cbsSettled -and (Test-FbHardwareGateComplete)) {
-            $fbCbsServicing = $false
-            foreach ($fbCbsLeaf in @('RebootPending', 'RebootInProgress', 'PackagesPending', 'PendingRequired')) {
-                $fbCbsPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\$fbCbsLeaf"
-                try { if (Test-Path -LiteralPath $fbCbsPath) { $fbCbsServicing = $true } } catch {}
-            }
-            if (-not $fbCbsServicing) {
-                Write-FbLog 'Hardware gate is complete and CBS has no servicing reboot key. The leftover signal is Windows Update RebootRequired. Sysprep /oobe /reboot instead of restarting into Audit.' 'WARN'
-                try {
-                    $fbWuRebootKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-                    if (Test-Path -LiteralPath $fbWuRebootKey) {
-                        Remove-Item -LiteralPath $fbWuRebootKey -Recurse -Force -ErrorAction SilentlyContinue
-                        Write-FbLog 'Removed the Windows Update RebootRequired key before sysprep.' 'INFO'
-                    }
-                } catch {}
+        # PASS complete OR hardware-fail Restart seal: WU-only RebootRequired
+        # (no CBS leaf) must not bounce back to Audit. Dump 4FVGN94-0919: fail
+        # Restart never wrote .hardware-gate-complete, so the old PASS-only gate
+        # skipped this clear, withheld scrub/sysprep, and rebooted to desktop.
+        $fbGateDoneForWuOnly = $false
+        try { $fbGateDoneForWuOnly = [bool](Test-FbHardwareGateComplete) } catch { $fbGateDoneForWuOnly = $false }
+        $fbFailSealForWuOnly = $false
+        try { $fbFailSealForWuOnly = [bool]$script:FbHardwareFailSealRequested } catch { $fbFailSealForWuOnly = $false }
+        if (-not $cbsSettled -and ($fbGateDoneForWuOnly -or $fbFailSealForWuOnly -or $fbCapSealForWuOnly)) {
+            if (Clear-FbWuOnlyRebootRequired -Context 'STAGE 2 seal') {
+                Write-FbLog ('Hardware seal path ready (complete={0} failSeal={1} iterationCap={2}) and CBS has no servicing reboot key. The leftover signal is Windows Update RebootRequired. Sysprep /oobe instead of restarting into Audit.' -f $fbGateDoneForWuOnly, $fbFailSealForWuOnly, $fbCapSealForWuOnly) 'WARN'
                 $cbsSettled = $true
             }
         }
 
         if (-not $cbsSettled) {
-            Write-FbLog 'OOBE handoff (STAGE 2): pre-sysprep CBS-settle wait did NOT clear within budget. NOT invoking sysprep (would refuse with 0x139f). Sentinel-preserving PendingSysprep on disk (already true from the convergence gate) and routing to plain shutdown so the next boot can retry STAGE 2 from a freshly-rebooted state.' 'ERROR'
-            # 2026.05.13.2210-fullscope-multipass-progress-fixes
-            # Critical Fix 2: sentinel-preserve only. PendingSysprep
-            # is the convergence gate's single writer; we must not
-            # re-assert it here.
+            Write-FbLog 'OOBE handoff (STAGE 2): pre-sysprep CBS-settle wait did NOT clear within budget. NOT invoking sysprep (would refuse with 0x139f). Latched PendingSysprep=true and routing to reboot so the next boot can retry STAGE 2.' 'ERROR'
+            # Hardware-fail seal (and any STAGE 2 entry that never hit WU
+            # convergence) can have PendingSysprep=false on disk. Sentinel-
+            # preserve alone left 4FVGN94-0919 at False and Audit desktop.
             try {
                 $stage2RetryDisk = Load-State
                 Save-State `
                     -EmptySweepCount   ([int]$stage2RetryDisk.EmptySweepCount) `
-                    -LastPass          ([string]$stage2RetryDisk.LastPass) `
+                    -LastPass          'oobe-handoff-stage2-cbs-retry' `
                     -StartTime         ([string]$stage2RetryDisk.StartTime) `
                     -FailureCount      ([int]$stage2RetryDisk.FailureCount) `
                     -UpdateRetry       $stage2RetryDisk.UpdateRetry `
@@ -16105,10 +16378,11 @@ function Invoke-FbOobeHandoff {
                     -BootCount         ([int]$stage2RetryDisk.BootCount) `
                     -ForceHiddenKeys   @($stage2RetryDisk.ForceHiddenKeys) `
                     -RebootIterations  ([int]$stage2RetryDisk.RebootIterations) `
-                    -SysprepRetryCount ([int]$stage2RetryDisk.SysprepRetryCount)
-                Write-FbLog ("OOBE handoff (STAGE 2 retry): PendingSysprep preserved on disk via sentinel (current value={0})." -f ([bool]$stage2RetryDisk.PendingSysprep)) 'INFO'
+                    -SysprepRetryCount ([int]$stage2RetryDisk.SysprepRetryCount) `
+                    -PendingSysprep    $true
+                Write-FbLog 'OOBE handoff (STAGE 2 retry): PendingSysprep latched true for next-boot STAGE 2.' 'INFO'
             } catch {
-                Write-FbLog ("OOBE handoff (STAGE 2 retry): sentinel-preserve Save-State threw: {0}" -f $_.Exception.Message) 'WARN'
+                Write-FbLog ("OOBE handoff (STAGE 2 retry): PendingSysprep latch Save-State threw: {0}" -f $_.Exception.Message) 'WARN'
             }
             # Re-arm triggers BEFORE shutdown; the relaunch needs
             # to fire on the next boot. Invoke-FbReboot's STAGE 1
@@ -16166,14 +16440,16 @@ function Invoke-FbOobeHandoff {
         # file (per-image cleanup in SetupComplete.cmd is the primary
         # guarantor, this is the secondary belt-and-braces).
         # ==========================================================
-        $bugJjGivenUpCount = 0
+            $bugJjGivenUpCount = 0
         $bugJjSoftCount    = 0
         $bugJjLedgerCount  = 0
+        $bugJjQueueCount   = 0
         try {
             $cleanupDisk = Load-State
             try { $bugJjGivenUpCount = @($cleanupDisk.GivenUpUpdateIds).Count } catch {}
             try { $bugJjSoftCount    = @($cleanupDisk.SoftGivenUpCounters.Keys).Count } catch {}
             try { $bugJjLedgerCount  = @($cleanupDisk.SuccessLedgerIds).Count } catch {}
+            try { $bugJjQueueCount   = @($cleanupDisk.WorkQueue).Count } catch { $bugJjQueueCount = 0 }
             $bugJjResetStability = @{
                 LastFingerprint  = ''
                 ConsecutiveCount = 0
@@ -16196,8 +16472,9 @@ function Invoke-FbOobeHandoff {
                 -SuccessLedgerIds    @() `
                 -ExactTitleSuccess   @() `
                 -ExactTitleSkipIds   @() `
-                -ScanStability       $bugJjResetStability
-            Write-FbLog ("Bug JJ: post-sysprep cleanup of GivenUpUpdateIds ({0} entries), SoftGivenUpCounters ({1} entries), SuccessLedgerIds ({2} entries), ScanStability state before sysprep launch." -f $bugJjGivenUpCount, $bugJjSoftCount, $bugJjLedgerCount) 'INFO'
+                -ScanStability       $bugJjResetStability `
+                -WorkQueue           @()
+            Write-FbLog ("Bug JJ: post-sysprep cleanup of GivenUpUpdateIds ({0} entries), SoftGivenUpCounters ({1} entries), SuccessLedgerIds ({2} entries), WorkQueue ({3} entries), ScanStability state before sysprep launch." -f $bugJjGivenUpCount, $bugJjSoftCount, $bugJjLedgerCount, $bugJjQueueCount) 'INFO'
         } catch {
             try { Write-FbLog ("Bug JJ: post-sysprep cleanup Save-State threw: {0}; proceeding to sysprep with state un-cleared (cosmetic only, non-blocking)." -f $_.Exception.Message) 'WARN' } catch {}
         }
@@ -16344,6 +16621,11 @@ function Invoke-FbOobeHandoff {
         if ($script:FbHardwareFailSealRequested) {
             $script:FbHardwareGateFailed = $true
             $script:FbHardwareGateAwaitingOperator = $false
+            try {
+                if (-not (Test-Path -LiteralPath $fbHwDone)) {
+                    Set-Content -LiteralPath $fbHwDone -Value ('hardware-gate FAIL seal-requested at {0}' -f (Get-Date -Format 'o')) -Encoding ascii -Force
+                }
+            } catch {}
             Write-FbLog 'Hardware fail Restart: seal already requested. Not probing again.' 'WARN'
         } elseif (Test-Path -LiteralPath $fbHwDone) {
             $script:FbHardwareGateFailed = [bool](Test-Path -LiteralPath $fbHwFail)
@@ -16499,8 +16781,8 @@ function Invoke-FbOobeHandoff {
         # 5.4.3 (FBTGJB4-0943): arm the ship reaper BEFORE sysprep.exe. The copy
         # inside Invoke-SysprepToOobe runs after -Wait returns and loses the race
         # with /reboot (FAIL path) / generalize shutdown (PASS path). Arming now
-        # writes the specialize SetupComplete backstop and starts the detached
-        # Temp reaper while this process is still alive.
+        # writes FbShipReaper ONSTART (OEM-safe; not SetupComplete.cmd) and starts
+        # the detached Temp reaper while this process is still alive.
         try {
             Register-FbFinalShipReaper
         } catch {
@@ -17770,6 +18052,8 @@ if ($state.ForceHiddenKeys) {
 # counts process starts (the very first boot is not an issued reboot).
 $rebootIterations = 0
 if ($state.RebootIterations) { $rebootIterations = [int]$state.RebootIterations }
+# Set by each MaxRebootIterations finalize branch; consumed before Complete-And-Exit.
+$capFinalizeReason = ''
 # Number of sysprep launch attempts in this cycle. Bumped by
 # Invoke-SysprepToOobe. Carried through every Save-State call so we
 # never accidentally reset it to zero from one of the many state writes
@@ -17845,7 +18129,21 @@ Save-State `
 
 Initialize-UiStateFromDisk
 try { Clear-FbOobeSoundUserRebootGate } catch {}
-if ($script:UiUpdates.Count -eq 0) {
+$fbPriorBootRows = $false
+try { $fbPriorBootRows = [bool]$script:FbUiLoadedFromPriorBoot } catch { $fbPriorBootRows = $false }
+if ($fbPriorBootRows) {
+    $dropIds = New-Object System.Collections.Generic.List[string]
+    foreach ($fbId in @($script:UiUpdates.Keys)) {
+        $fbSt = ''
+        try { $fbSt = [string]$script:UiUpdates[$fbId].Status } catch { $fbSt = '' }
+        if ($fbSt -match '(?i)^(Completed|Done|Still offered|Skipped)$') { [void]$dropIds.Add([string]$fbId) }
+    }
+    foreach ($fbId in $dropIds) {
+        try { $script:UiUpdates.Remove($fbId) } catch {}
+    }
+    Set-UiPhase -Phase 'Scanning' -Message 'Checking for updates...'
+    Write-FbLog ("Startup: prior-boot terminal rows dropped ({0}); phase=Scanning so splash does not flash Done cards." -f $dropIds.Count) 'INFO'
+} elseif ($script:UiUpdates.Count -eq 0) {
     Set-UiPhase -Phase 'Startup' -Message 'Initializing update service...'
 } else {
     Write-FbLog ("Startup: kept {0} wu-status row(s) and phase='{1}' so splash is not blank." -f $script:UiUpdates.Count, [string]$script:UiPhase) 'INFO'
@@ -18192,6 +18490,12 @@ function Invoke-FbWuInlineRetryPass {
     $result.Attempted = $true
     $totalInstalled = 0
     $totalStillFailed = 0
+    # CompletionMarker / STAGE 1 can reach here before the main-loop
+    # FbPnpDriverCache init. Prime the cache so driver reoffer checks
+    # do not throw "variable has not been set" and wipe the apply pass.
+    try { [void](Get-FbPnpSignedDriversCached) } catch {
+        Write-FbLog ("[inline-retry] PnP driver cache prime threw: {0}; continuing." -f $_.Exception.Message) 'WARN'
+    }
     Write-FbLog ("[inline-retry] Applying {0} update(s) in one cycle (no class partitions)." -f $scanRows.Count) 'WARN'
     $bucketRes = $null
     try {
@@ -18302,8 +18606,14 @@ function Test-FbWuKbAlreadyInstalled {
 
 function Get-FbPnpSignedDriversCached {
     # Do not wrap Win32_PnPSignedDriver results in @(). Windows PowerShell 5.1
-    # throws "Argument types do not match" / cannot retrieve an unset
-    # $script:FbPnpDriverCache, which aborted the whole install pass.
+    # throws "Argument types do not match" on some hosts. Also: StrictMode /
+    # unset $script:FbPnpDriverCache throws "cannot be retrieved because it
+    # has not been set" on CompletionMarker STAGE 1 inline-retry, which runs
+    # before the main-loop init and aborted residual driver installs
+    # (GYMWTQ3-1111). Probe with Get-Variable like Bug E (_FbDriverFirst...).
+    if (-not (Get-Variable -Name FbPnpDriverCache -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:FbPnpDriverCache = $null
+    }
     if ($null -eq $script:FbPnpDriverCache) {
         $list = New-Object System.Collections.Generic.List[object]
         try {
@@ -19796,6 +20106,7 @@ function Invoke-FbWuEndOfPassDecision {
                 -LastScanResultCount 0
         } catch {}
         Write-FbLog ("EndOfPass[{0}]: {1}. Routing to Invoke-FbReboot which will fast-path STAGE 2 / patient shutdown into STAGE 1." -f $PassIndex, $decision.Reason) 'WARN'
+        try { Write-FbSuperLog -Category 'seal' -Message 'PendingSysprep latched' -Data @{ pass = $PassIndex; reason = [string]$decision.Reason } } catch {}
         try { Set-FbDashboardLatchDiag -Stage 'convergence-confirmed' -Message ('Pass {0} converged. Routing to STAGE 1 sysprep handoff.' -f $PassIndex) -Phase 'Completed' } catch {}
         Invoke-FbReboot -Reason ('Convergence confirmed at pass {0}; routing to STAGE 1 sysprep handoff.' -f $PassIndex)
         return $decision
@@ -19976,6 +20287,11 @@ if (Test-FbDestageSkipWu) {
 # said updates were complete. The function is defined above this point.
 if ($script:DeferredHardwareGateHandoff) {
     Write-FbLog '6.1.20: deferred CompletionMarker hardware gate. Invoke-FbWuInlineRetryPass is defined; STAGE 1 will install residuals before hardware.' 'WARN'
+    # STAGE 1 inline-retry runs here and never reaches the main-loop
+    # FbPnpDriverCache init below. Declare the cache before handoff.
+    if (-not (Get-Variable -Name FbPnpDriverCache -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:FbPnpDriverCache = $null
+    }
     try { [void](Invoke-FbPrepareHardwareGateRecovery -Reason 'CompletionMarker relaunch: hardware checks still required before sysprep.') } catch {}
     Invoke-FbOobeHandoff -Reason 'CompletionMarker relaunch: hardware checks still required before sysprep.'
     return
@@ -20613,6 +20929,7 @@ while ($iter -lt $maxIterations) {
             $capMsg = ("Max reboot iterations ({0}) reached at end of Pass {1}; deferring {2} remaining update(s) to first user logon." -f $MaxRebootIterations, $iter, $remainingCount)
             Write-FbLog $capMsg 'WARN'
             Set-UiPhase -Phase 'IterationCap' -Message $capMsg
+            $capFinalizeReason = $capMsg
             break
         }
 
@@ -20657,6 +20974,7 @@ while ($iter -lt $maxIterations) {
                 Invoke-FbRebootWithFreshStateCheck -Reason 'scan timeout exceeded retries'
             } else {
                 Write-FbLog ("Scan timed out but already at MaxRebootIterations ({0}); proceeding to final verification." -f $MaxRebootIterations) 'WARN'
+                $capFinalizeReason = ("Scan timed out at MaxRebootIterations ({0})." -f $MaxRebootIterations)
                 break
             }
         }
@@ -20703,6 +21021,18 @@ while ($iter -lt $maxIterations) {
 # Final verification
 # ----------------------------------------------------------------------------
 
+$finalCheck = @()
+$finalCheckSucceeded = $false
+$finalRetry = 0
+$script:FbFinalCheckSkipped = $false
+if (Test-FbVerifiedEmptyScan) {
+    # STAGE 1 or the last pass already proved an empty scan this cycle.
+    # A second full FinalCheck (network wait + service reset + scan) only repeats it.
+    $finalCheckSucceeded = $true
+    $script:FbFinalCheckSkipped = $true
+    Write-FbLog 'Final check skipped: verified empty scan already recorded this cycle.' 'INFO'
+    try { Set-UiPhase -Phase 'Verifying' -Message 'Verifying updates.' } catch {}
+} else {
 Set-UiPhase -Phase 'FinalCheck' -Message 'Running final update verification...'
 Wait-ForInternet -SleepSeconds 30
 Reset-WindowsUpdateServices
@@ -20710,9 +21040,6 @@ Start-Sleep -Seconds 5
 Invoke-UsoScanKick
 Start-Sleep -Seconds 8
 
-$finalCheck = @()
-$finalCheckSucceeded = $false
-$finalRetry = 0
 while (-not $finalCheckSucceeded) {
     Wait-ForInternet -SleepSeconds 30
     try {
@@ -20741,12 +21068,13 @@ while (-not $finalCheckSucceeded) {
         Start-Sleep -Seconds 20
     }
 }
+}
 
 $finalCount = ($finalCheck | Measure-Object).Count
 Write-FbLog "End-of-cycle check: $finalCount remaining update(s)"
 Set-UiPhase -Phase 'FinalCheck' -Message ("Final verification found {0} remaining update(s)." -f $finalCount)
 
-if (-not $finalCheckSucceeded -or $runHadErrors) {
+if ((-not $finalCheckSucceeded) -or ($runHadErrors -and -not $script:FbFinalCheckSkipped)) {
     $failureCount++
     Save-State -EmptySweepCount 0 -LastPass 'final-check-error' -StartTime $startTime -FailureCount $failureCount -UpdateRetry $updateRetryMap -GivenUpUpdateIds @($givenUpSet) -BootCountByKey $bootCountByKey -BootCount $bootCount -ForceHiddenKeys @($forceHiddenSet) -RebootIterations $rebootIterations -SysprepRetryCount $sysprepRetryCount
     if ($failureCount -ge $MaxFailureRetry) {
@@ -20757,6 +21085,7 @@ if (-not $finalCheckSucceeded -or $runHadErrors) {
         $capMsg = ("Max reboot iterations ({0}) reached after final-check error; finalizing to OOBE." -f $MaxRebootIterations)
         Write-FbLog $capMsg 'WARN'
         Set-UiPhase -Phase 'IterationCap' -Message $capMsg
+        $capFinalizeReason = $capMsg
     } else {
         # 2026.05.13.2213h-real-convergence-and-ti-serialization Bug P:
         # attempt inline retry BEFORE rebooting. Pre-2213h this path
@@ -20832,6 +21161,7 @@ if (Test-FbWuRebootRequired) {
         $capMsg = ("Reboot pending after final check, but Max reboot iterations ({0}) reached; finalizing to OOBE." -f $MaxRebootIterations)
         Write-FbLog $capMsg 'WARN'
         Set-UiPhase -Phase 'IterationCap' -Message $capMsg
+        $capFinalizeReason = $capMsg
         Save-State -EmptySweepCount 0 -LastPass 'final-check-pending-reboot-cap' -StartTime $startTime -FailureCount 0 -UpdateRetry $updateRetryMap -GivenUpUpdateIds @($givenUpSet) -BootCountByKey $bootCountByKey -BootCount $bootCount -ForceHiddenKeys @($forceHiddenSet) -RebootIterations $rebootIterations -SysprepRetryCount $sysprepRetryCount
     } else {
         Save-State -EmptySweepCount 0 -LastPass 'final-check-pending-reboot' -StartTime $startTime -FailureCount 0 -UpdateRetry $updateRetryMap -GivenUpUpdateIds @($givenUpSet) -BootCountByKey $bootCountByKey -BootCount $bootCount -ForceHiddenKeys @($forceHiddenSet) -RebootIterations $rebootIterations -SysprepRetryCount $sysprepRetryCount
@@ -20873,10 +21203,19 @@ Write-FbLog "Empty sweep count: $emptySweepCount / $RequiredEmptySweeps"
 if ($emptySweepCount -lt $RequiredEmptySweeps) {
     if ($rebootIterations -ge $MaxRebootIterations) {
         Write-FbLog ("Confirmation-sweep reboot blocked: Max reboot iterations ({0}) reached; finalizing." -f $MaxRebootIterations) 'WARN'
+        $capFinalizeReason = ("Confirmation-sweep reboot blocked at Max reboot iterations ({0})." -f $MaxRebootIterations)
     } else {
         Set-UiPhase -Phase 'FinalCheck' -Message 'Running confirmation reboot before completion.'
         Invoke-FbRebootWithFreshStateCheck -Reason 'confirmation reboot before declaring complete'
     }
+}
+
+# Ceiling with updates still offered stays on the STAGE 1 inline-install path.
+if ($finalCount -eq 0 -and ($capFinalizeReason -or $rebootIterations -ge $MaxRebootIterations)) {
+    if (-not $capFinalizeReason) {
+        $capFinalizeReason = ("Finalizing at Max reboot iterations ({0})." -f $MaxRebootIterations)
+    }
+    Invoke-FbIterationCapFinalizeHygiene -Reason $capFinalizeReason
 }
 
 if ($finalCount -gt 0) {

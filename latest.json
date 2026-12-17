@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.1.0",
-    "payloadVersion":  "7.1.4",
+    "launcherVersion":  "7.2.2",
+    "payloadVersion":  "7.2.17",
     "channel":  "release",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,9 +35,27 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/latest.json"
              },
-    "portableSha256":  "2dff4e06755a5e523478f43d7575890a3d76aa3465f280fb43e3788ebde29574",
-    "portableSize":  73246208,
+    "portableSha256":  "4f2710511a19d689f0d4898d025596697593f71fdc01d8fc1a6da5d04a72aa95",
+    "portableSize":  73258779,
     "changelog":  [
+                      {
+                          "version":  "7.2.17",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.2.17. Launcher 7.2.2; product and payload 7.2.17.",
+                                          "Added",
+                                          "Updates splash: Image date and Payload version badge beside the logo.",
+                                          "Destage Super Logging: detailed JSONL under Logs\\Super (destage sticks only), with fb-im Scrub Super Logs.",
+                                          "Changed",
+                                          "Splash STATUS: Restarting stays Restarting through the reboot ladder; hardware settle uses Checking hardware instead of Waiting.",
+                                          "Restart progress updates every second during patient reboot waits.",
+                                          "Iteration-cap finalize: clear Windows Update-only RebootRequired and empty WorkQueue before OOBE handoff.",
+                                          "Ship / seal: FbShipReaper ONSTART backstop; SetupComplete is not left on OEM Pro.",
+                                          "Hardware gate: Lonewolf.cfg pass/fail video lists with optional random pick.",
+                                          "Fixed",
+                                          "SuperLog no longer arms on release stamps; release seal removes Super Log files."
+                                      ]
+                      },
                       {
                           "version":  "7.1.0",
                           "date":  "2026-12-07",

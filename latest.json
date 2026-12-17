@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.3.3",
-    "payloadVersion":  "7.3.18",
+    "launcherVersion":  "7.4.4",
+    "payloadVersion":  "7.4.19",
     "channel":  "release",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,9 +35,19 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/main/latest.json"
              },
-    "portableSha256":  "b06b2fc08132d18cd827a263bb31fb040bdecb084aa93520859a712bf85af10f",
-    "portableSize":  73259217,
+    "portableSha256":  "e81b598720c397130b5ea502191cd957157d854c450d463817c8b00debb1d155",
+    "portableSize":  73259455,
     "changelog":  [
+                      {
+                          "version":  "7.4.19",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.4.19. Launcher 7.4.4; product and payload 7.4.19.",
+                                          "Fixed",
+                                          "USB stick builder",
+                                          "ARM Google Drive Full Rebuild no longer stays at 0%: Drive download progress updates overall/card state, including multi-GB files when Drive omits Content-Length."
+                                      ]
+                      },
                       {
                           "version":  "7.3.18",
                           "date":  "2026-12-17",

@@ -4838,7 +4838,9 @@ try {
                     if ($obj.event -eq 'log' -and $obj.message) {
                         EmitLog -Disk 0 -Msg ([string]$obj.message)
                     } elseif ($obj.event -eq 'progress' -and ($null -ne $obj.pct)) {
-                        Emit @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = [int]$obj.pct }
+                        $prog = @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = [int]$obj.pct }
+                        if ($obj.message) { $prog['message'] = [string]$obj.message }
+                        Emit $prog
                     } elseif ($obj.event -eq 'error' -and $obj.message) {
                         EmitError -Disk 0 -Msg ([string]$obj.message)
                     }

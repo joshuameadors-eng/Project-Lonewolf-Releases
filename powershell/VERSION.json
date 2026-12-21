@@ -1,8 +1,8 @@
 {
     "_comment": "Product/payload version (version and payloadVersion) is independent of launcherVersion. npm start destage staging product version (chips, image dates, changelog, arch enablement) always comes from this file. Changelog entries are only for official RELEASE/MAJOR cuts pushed to the public main release feed (not per-DEV destage bumps). Packaged Dev and production changelog/update feeds use public GitHub latest.json (main) or latest-dev.json (packaged Dev). The ISO share and Drive VERSION.json must not host launcher exe, payload zip, or live version overlay.",
-    "version": "7.6.21",
-    "payloadVersion": "7.6.21",
-    "launcherVersion": "7.6.6",
+    "version": "7.7.25",
+    "payloadVersion": "7.7.25",
+    "launcherVersion": "7.7.9",
     "launcherExeName": "LoneWolf-Launcher.exe",
     "dev": {
         "_comment": "npm start destage always versions from this checkout VERSION.json (local ISO, HQ UNC, or Drive HTTPS Image Ready). Packaged Dev uses the public dev branch / latest-dev.json. Packaged production uses main / latest.json. Google Drive media is HTTPS-only (no Drive for Desktop). A Drive folder URL is never ShareRoot. Do not publish exe/zip to Drive. Do not overlay Drive HTTPS VERSION.json on destage.",
@@ -25,6 +25,23 @@
         }
     },
     "changelog": [
+        {
+            "version": "7.7.25",
+            "date": "2026-12-21",
+            "changes": [
+                "Official release 7.7.25. Launcher 7.7.9; product and payload 7.7.25.",
+                "Changed",
+                "USB stick builder",
+                "Google Drive media download shows total size and resumes partial files with higher concurrency.",
+                "Quick Update does not refresh install*.swm when the stick image date is already current.",
+                "WinPE install UI",
+                "Shows when the USB stick can be removed safely after install completes.",
+                "Windows Update loop",
+                "Skips a duplicate STAGE 1 online scan after an empty final-check.",
+                "Keeps skipping wedged Tier 1-3 reboot steps across boots until seal.",
+                "Strips developer DEBUG notes from build-version.txt on non-destage sticks."
+            ]
+        },
         {
             "version": "7.6.21",
             "date": "2026-12-17",

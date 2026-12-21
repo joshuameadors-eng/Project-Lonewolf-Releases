@@ -3824,6 +3824,7 @@ $workerDiskBlock = {
                 }
             }
             if ($behind -and -not [string]::IsNullOrWhiteSpace($refreshSet)) {
+                J @{ event='log'; disk=$DiskNumber; message=("install-refresh: stick imageBuildDate={0} imageVersion={1}; staging imageBuildDate={2} imageVersion={3}" -f $stickImageBuildDate, $stickImageVersion, $refreshDate, $refreshIv) }
                 JPhase 'install-refresh'
                 JProgress 'install-refresh' 0
                 Copy-LwInstallSwmSetToVolume -SetDir $refreshSet -VolumeRoot $dataRoot -Log {
@@ -3844,6 +3845,8 @@ $workerDiskBlock = {
                 JPhase 'overlay-update'
             } elseif ($behind) {
                 J @{ event='log'; disk=$DiskNumber; message='Refreshing install image: Image Ready is newer but no install*.swm set was found locally or on Drive' }
+            } else {
+                J @{ event='log'; disk=$DiskNumber; message=("install-refresh: skipped (stick image up to date; stickDate={0} stagingDate={1})" -f $stickImageBuildDate, $refreshDate) }
             }
         }
 

@@ -249,14 +249,16 @@ call :FB_UI_PROGRESS 6 "Done"
 echo [%DATE% %TIME%] SUCCESS - rebooting into Windows >> "%LOG%"
 call :FB_UI_RESOLVE
 if defined FB_UI_SCRIPT (
-    "!FB_UI_PS!" -NoProfile -ExecutionPolicy Bypass -File "!FB_UI_SCRIPT!" -Action Done -Text "Windows install complete. Rebooting into Windows." 2>nul
+    "!FB_UI_PS!" -NoProfile -ExecutionPolicy Bypass -File "!FB_UI_SCRIPT!" -Action Done -Text "You can safely remove the USB stick." -Reason "Rebooting into Windows..." 2>nul
 ) else (
     echo.
     echo ============================================================
-    echo   Windows install complete. Rebooting into Windows.
+    echo   You can safely remove the USB stick.
+    echo   Rebooting into Windows...
     echo ============================================================
     echo.
 )
+timeout /t 8 /nobreak >nul
 wpeutil reboot
 exit /b 0
 

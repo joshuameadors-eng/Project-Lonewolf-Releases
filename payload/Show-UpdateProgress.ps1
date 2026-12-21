@@ -4191,6 +4191,13 @@ function Get-FbSplashSafeActivityMessage {
     return (($t -replace '\s{2,}', ' ').Trim())
 }
 
+function Test-FbSplashLiveUpdateStatus {
+    # Verifying keeps these rows. Completed/Done is cleared off the list.
+    param([string]$Status)
+    $s = if ([string]::IsNullOrWhiteSpace($Status)) { '' } else { $Status.Trim() }
+    return [bool]($s -match '(?i)^(Downloading|Installing|Reapplying|Retry next boot|Retrying)\b')
+}
+
 function Get-FbSplashRowStatusForPhase {
     # Display (and only display) so a stale Installing/Downloading/Rebooting
     # row cannot sit under a Waiting headline, and a Waiting row cannot sit
@@ -4613,8 +4620,13 @@ function Set-FbSplashStatusSurfaceFromPhase {
         return
     }
     if ($displayPhase -match '^(?i)(Verifying|FinalCheck)$') {
-        # Never keep the previous pass cards under Verifying.
-        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying updates' -Detail '' -Spinner -Accent '#FF22D3EE'
+        # In-flight rows stay on the list. Completed rows are cleared by hydrate.
+        if (-not $HasRows) {
+            Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying updates' -Detail '' -Spinner -Accent '#FF22D3EE'
+        } else {
+            try { Hide-FbSplashStatusNotice } catch {}
+            try { Clear-FbSplashHandoffLayout } catch {}
+        }
         return
     }
     if ($displayPhase -match '^(?i)(Checking|Scanning)$') {
@@ -4658,9 +4670,18 @@ function Invoke-FbSplashHydrateFromDisk {
         try { Write-FbSplashSuperPhase -State $state -DisplayPhase $displayPhase } catch {}
         $stateMsg = [string]$state.Message
         Set-FbSplashPassStatus -Text (Get-FbSplashShortStatusLine -PhaseOrPass $displayPhase) -Phase $displayPhase -Message $stateMsg
-        $fbHasRows = @($state.Updates).Count -gt 0
+        $liveUpdates = @($state.Updates | Where-Object { $_ -and (Test-FbSplashLiveUpdateStatus -Status ([string]$_.Status)) })
+        $isVerify = $displayPhase -match '^(?i)(Verifying|FinalCheck)$'
+        $fbHasRows = if ($isVerify) { $liveUpdates.Count -gt 0 } else { @($state.Updates).Count -gt 0 }
         Set-FbSplashStatusSurfaceFromPhase -DisplayPhase $displayPhase -Message $stateMsg -PriorBoot:([bool]$state.PriorBoot) -HasRows $fbHasRows
-        if ($displayPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Startup|Preparing|Rebooting|restart-for-checks)$') {
+        if ($isVerify) {
+            # Drop Completed/Done. Keep Downloading, Installing, Reapplying, Retry next boot.
+            if ($liveUpdates.Count -gt 0) {
+                Set-FbSplashUpdatesContent -Items $liveUpdates
+            } else {
+                Set-FbSplashUpdatesContent -Items @() -KeepEmpty
+            }
+        } elseif ($displayPhase -notmatch '^(?i)(Checking|Scanning|Startup|Preparing|Rebooting|restart-for-checks)$') {
             if (@($state.Updates).Count -gt 0) {
                 Set-FbSplashUpdatesContent -Items $state.Updates
             } else {
@@ -4919,7 +4940,10 @@ function Update-FbSplashUpdateCards {
 }
 
 function Set-FbSplashUpdatesContent {
-    param([object[]]$Items)
+    param(
+        [object[]]$Items,
+        [switch]$KeepEmpty
+    )
     $list = @()
     if ($null -ne $Items) { $list = @($Items) }
     if (($script:FbSplashOsCurrentFeatureRank -gt 0) -and $list.Count -gt 0) {
@@ -4927,6 +4951,8 @@ function Set-FbSplashUpdatesContent {
     }
     if ($list.Count -gt 0) {
         $script:FbSplashLastKnownUpdates = $list
+    } elseif ($KeepEmpty) {
+        $script:FbSplashLastKnownUpdates = @()
     } elseif (-not $script:FbSplashHandoffLayoutActive -and @($script:FbSplashLastKnownUpdates).Count -gt 0) {
         $list = @($script:FbSplashLastKnownUpdates)
     }

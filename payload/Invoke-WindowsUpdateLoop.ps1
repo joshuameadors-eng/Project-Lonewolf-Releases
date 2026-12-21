@@ -558,6 +558,13 @@ $script:DefenderStateFlag = $DefenderStateFlag
 $RebootTierLogPath        = Join-Path $FbStateDir 'reboot-tier.log'
 $script:RebootTierLogPath = $RebootTierLogPath
 $script:SkipToTier4OnNextReboot = $false
+# Sticky across boots this pipeline: Tier 1-3 known-wedged on this box.
+# reboot-tier.log alone is not enough; a Tier 4+ success rewrites the
+# last line and would re-arm the full ladder on the next reboot.
+$FbSkipTier13MarkerPath = Join-Path $FbStateDir '.reboot-skip-tier1-3'
+$script:FbSkipTier13MarkerPath = $FbSkipTier13MarkerPath
+# StrictMode-safe: always defined before STAGE 1 / InstallsCompleted gate.
+$script:FbInformationalScanEmptyThisBoot = $false
 # 5.4.19: splash may SW_HIDE WWAHost/CloudExperienceHost only while this
 # marker's PID is a live WU-loop process that is painting splash over Audit.
 $FbWuLoopPaintingMarker = Join-Path $FbStateDir '.wu-loop-painting'
@@ -2279,15 +2286,43 @@ try {
                         if ($lastTier -ge 1 -and $lastTier -le 3) {
                             Write-FbLog ("Startup recovery: prior boot's reboot ladder reached Tier {0}/7 then wedged; if this boot needs another reboot, will START at Tier 4 (skip the known-wedged Tier 1-3 dance). LastTierLine='{1}'" -f $lastTier, $lastTierLine) 'WARN'
                             $script:SkipToTier4OnNextReboot = $true
+                            # Inline write: Set-FbSkipTier13Marker is defined later in this script.
+                            try {
+                                if (-not (Test-Path -LiteralPath $FbStateDir)) {
+                                    New-Item -ItemType Directory -Path $FbStateDir -Force -ErrorAction SilentlyContinue | Out-Null
+                                }
+                                $skipMarker = if ($script:FbSkipTier13MarkerPath) { [string]$script:FbSkipTier13MarkerPath } else { Join-Path $FbStateDir '.reboot-skip-tier1-3' }
+                                Set-Content -LiteralPath $skipMarker -Value ('skip-tier1-3 {0} startup-recovery-tier-{1}' -f (Get-Date).ToString('o'), $lastTier) -Encoding ASCII -Force
+                            } catch {}
                         } elseif ($lastTier -ge 4) {
-                            Write-FbLog ("Startup recovery: prior boot's reboot ladder reached Tier {0}/7 (>=4) then succeeded; full 7-tier cascade re-armed for next reboot. LastTierLine='{1}'" -f $lastTier, $lastTierLine) 'INFO'
+                            $stickySkip = $false
+                            try {
+                                $skipMarker = if ($script:FbSkipTier13MarkerPath) { [string]$script:FbSkipTier13MarkerPath } else { Join-Path $FbStateDir '.reboot-skip-tier1-3' }
+                                $stickySkip = [bool](Test-Path -LiteralPath $skipMarker)
+                            } catch { $stickySkip = $false }
+                            if ($stickySkip) {
+                                Write-FbLog ("Startup recovery: prior boot's reboot ladder reached Tier {0}/7 (>=4) but sticky Tier 1-3 skip marker remains; next reboot still starts at Tier 4. LastTierLine='{1}'" -f $lastTier, $lastTierLine) 'WARN'
+                                $script:SkipToTier4OnNextReboot = $true
+                            } else {
+                                Write-FbLog ("Startup recovery: prior boot's reboot ladder reached Tier {0}/7 (>=4) then succeeded; full 7-tier cascade re-armed for next reboot. LastTierLine='{1}'" -f $lastTier, $lastTierLine) 'INFO'
+                            }
                         } else {
                             Write-FbLog ("Startup recovery: reboot-tier.log present but last line did not parse a Tier=N/7 token. LastTierLine='{0}'" -f $lastTierLine) 'INFO'
                         }
                     }
                 }
             } else {
-                Write-FbLog 'Startup recovery: reboot-tier.log not present (first watchdog wedge or prior boot pre-2213f); cascade will run from Tier 1 normally.' 'INFO'
+                $stickySkipNoLog = $false
+                try {
+                    $skipMarker = if ($script:FbSkipTier13MarkerPath) { [string]$script:FbSkipTier13MarkerPath } else { Join-Path $FbStateDir '.reboot-skip-tier1-3' }
+                    $stickySkipNoLog = [bool](Test-Path -LiteralPath $skipMarker)
+                } catch { $stickySkipNoLog = $false }
+                if ($stickySkipNoLog) {
+                    Write-FbLog 'Startup recovery: reboot-tier.log not present but sticky Tier 1-3 skip marker remains; next reboot starts at Tier 4.' 'WARN'
+                    $script:SkipToTier4OnNextReboot = $true
+                } else {
+                    Write-FbLog 'Startup recovery: reboot-tier.log not present (first watchdog wedge or prior boot pre-2213f); cascade will run from Tier 1 normally.' 'INFO'
+                }
             }
         } catch {
             Write-FbLog ("Startup recovery: reboot-tier.log probe threw: {0}; defaulting to full cascade." -f $_.Exception.Message) 'WARN'
@@ -2296,6 +2331,17 @@ try {
 } catch {
     Write-FbLog ("Watchdog probe failed (continuing without recovery flag): {0}" -f $_.Exception.Message) 'WARN'
 }
+
+# Honor sticky Tier 1-3 skip even when the watchdog wedge path did not run.
+try {
+    if (-not $script:SkipToTier4OnNextReboot) {
+        $skipMarker = if ($script:FbSkipTier13MarkerPath) { [string]$script:FbSkipTier13MarkerPath } else { Join-Path $FbStateDir '.reboot-skip-tier1-3' }
+        if (Test-Path -LiteralPath $skipMarker) {
+            $script:SkipToTier4OnNextReboot = $true
+            Write-FbLog 'Startup: sticky Tier 1-3 skip marker present; next Invoke-FbReboot starts at Tier 4.' 'WARN'
+        }
+    }
+} catch {}
 
 # ----------------------------------------------------------------------------
 # Loop mutex acquisition (with stale-mutex protection).
@@ -2897,6 +2943,18 @@ try {
     $buildMarkerLines += '7.1.1: The default scan does not list sound, trackpad, and other device drivers, so the hardware check failed and Windows Update stayed empty. The pass now also searches the Windows Update driver catalog. The firmware product key is installed and activated before seal. Loop 1.0.62->1.0.63. WuEngine 1.0.11->1.0.12.'
     $buildMarkerLines += '7.1.2: Driver-catalog merge threw Argument types do not match, so every scan failed and the splash had no update cards. Process each COM update in place. REBOOTS stays on the previous count until that restart actually boots. Loop 1.0.63->1.0.64. WuEngine 1.0.12->1.0.13. Show-UpdateProgress 3.0.40->3.0.41.'
     $buildMarkerLines += '7.1.3: Dumps 4FVGN94-1251 / PF5L05RV-1253. PnP driver cache threw on an unset script variable and aborted installs (installed=0). Restart to UEFI raced sysprep /reboot into OOBE; seal now uses /oobe without /reboot, cancels pending reboot, arms OsIndications, then /r /fw. Loop 1.0.64->1.0.65.'
+    # Release boxes: strip [DEBUG] developer-bypass notes from the
+    # operator-facing build marker. Destage sticks keep the full text.
+    $includeDebugNotes = $false
+    try {
+        if (Get-Command Get-FbBuildIdentity -ErrorAction SilentlyContinue) {
+            $bmId = Get-FbBuildIdentity -PayloadRoot @($FbRoot, $PSScriptRoot)
+            if ($bmId -and [bool]$bmId.Destage) { $includeDebugNotes = $true }
+        }
+    } catch { $includeDebugNotes = $false }
+    if (-not $includeDebugNotes) {
+        $buildMarkerLines = @($buildMarkerLines | Where-Object { $_ -notmatch '\[DEBUG\]' })
+    }
     [System.IO.File]::WriteAllLines($buildMarkerPath, $buildMarkerLines, [System.Text.Encoding]::UTF8)
     Write-FbLog ("Build marker written: {0} (LoopVersion={1})" -f $buildMarkerPath, $loopVer) 'INFO'
 } catch {
@@ -5220,6 +5278,60 @@ function Write-FbRebootTierLog {
     } catch { }
 }
 
+function Get-FbLastRebootTier {
+    # Last Tier=N/7 line in reboot-tier.log. -1 when the log is missing or unreadable.
+    try {
+        if (-not $script:RebootTierLogPath) { return -1 }
+        if (-not (Test-Path -LiteralPath $script:RebootTierLogPath)) { return -1 }
+        $tierLogLines = @(Get-Content -LiteralPath $script:RebootTierLogPath -ErrorAction SilentlyContinue)
+        if (-not $tierLogLines -or $tierLogLines.Count -eq 0) { return -1 }
+        $lastTierLine = ''
+        for ($i = $tierLogLines.Count - 1; $i -ge 0; $i--) {
+            $candidate = [string]$tierLogLines[$i]
+            if (-not [string]::IsNullOrWhiteSpace($candidate)) { $lastTierLine = $candidate; break }
+        }
+        if ([string]::IsNullOrWhiteSpace($lastTierLine)) { return -1 }
+        $m = [regex]::Match($lastTierLine, 'Tier=(\d+)/7')
+        if (-not $m.Success) { return -1 }
+        return [int]$m.Groups[1].Value
+    } catch {
+        return -1
+    }
+}
+
+function Get-FbSkipTier13MarkerPath {
+    if ($script:FbSkipTier13MarkerPath) { return [string]$script:FbSkipTier13MarkerPath }
+    return (Join-Path $FbStateDir '.reboot-skip-tier1-3')
+}
+
+function Test-FbSkipTier13Marker {
+    try { return [bool](Test-Path -LiteralPath (Get-FbSkipTier13MarkerPath)) } catch { return $false }
+}
+
+function Set-FbSkipTier13Marker {
+    param([string]$Reason = 'tier1-3-wedge')
+    try {
+        if (-not (Test-Path -LiteralPath $FbStateDir)) {
+            New-Item -ItemType Directory -Path $FbStateDir -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+        $line = ('skip-tier1-3 {0} {1}' -f (Get-Date).ToString('o'), $Reason)
+        Set-Content -LiteralPath (Get-FbSkipTier13MarkerPath) -Value $line -Encoding ASCII -Force
+        Write-FbLog ("Reboot ladder: sticky Tier 1-3 skip marker written ({0})." -f $Reason) 'WARN'
+    } catch {
+        try { Write-FbLog ("Reboot ladder: sticky Tier 1-3 skip marker write failed: {0}" -f $_.Exception.Message) 'WARN' } catch {}
+    }
+}
+
+function Clear-FbSkipTier13Marker {
+    try {
+        $p = Get-FbSkipTier13MarkerPath
+        if (Test-Path -LiteralPath $p) {
+            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+            Write-FbLog 'Reboot ladder: sticky Tier 1-3 skip marker cleared.' 'INFO'
+        }
+    } catch {}
+}
+
 function Wait-FbOsShutdownEvidence {
     <#
     .SYNOPSIS
@@ -6288,12 +6400,34 @@ function Invoke-FbReboot {
     # declare $tierState here (instead of inside the Tier
     # 1-3 wrap below) so it remains in scope for the Tier
     # 4-7 code path even when we skip Tier 1-3.
+    # Every reboot, not only the startup watchdog: a prior attempt that
+    # stopped at Tier 1-3 did not restart Windows. Skip Phase A/B and
+    # Restart-Computer and go to Tier 4 WMI. Sticky marker keeps that
+    # skip for later boots after Tier 4+ rewrote reboot-tier.log.
+    try {
+        if (-not $script:SkipToTier4OnNextReboot) {
+            if (Test-FbSkipTier13Marker) {
+                $script:SkipToTier4OnNextReboot = $true
+                Write-FbLog 'Invoke-FbReboot: sticky Tier 1-3 skip marker present. Starting at Tier 4.' 'WARN'
+            } else {
+                $priorTier = Get-FbLastRebootTier
+                if ($priorTier -ge 1 -and $priorTier -le 3) {
+                    $script:SkipToTier4OnNextReboot = $true
+                    Write-FbLog ("Invoke-FbReboot: reboot-tier.log last attempt was Tier {0}/7. Starting at Tier 4 (skip Phase A/B and Tier 2-3)." -f $priorTier) 'WARN'
+                    try { Set-FbSkipTier13Marker -Reason ("invoke-reboot-tier-{0}" -f $priorTier) } catch {}
+                }
+            }
+        }
+    } catch {
+        Write-FbLog ("Invoke-FbReboot: reboot-tier.log / sticky-skip probe threw: {0}; using the full ladder." -f $_.Exception.Message) 'WARN'
+    }
     $_skipToTier4 = [bool]$script:SkipToTier4OnNextReboot
     $script:SkipToTier4OnNextReboot = $false
     $tierState = @{ Current = 1; Max = 7; LastReason = $script:_FbPatientLastReason }
     if ($_skipToTier4) {
         Write-FbLog 'Invoke-FbReboot: 2213f Bug C recovery -- skipping Tier 1-3 (prior boot wedged at Tier 1-3 then escalated to Tier 4+ to actually reboot). Going straight to Tier 4 WMI Win32Shutdown.' 'WARN'
         try { Set-UiPhase -Phase 'Rebooting' -Message 'Reboot ladder: 2213f recovery jump to Tier 4 (Tier 1-3 known-wedged on prior boot).' } catch {}
+        try { Set-FbSkipTier13Marker -Reason 'invoke-reboot-skip-active' } catch {}
     }
     # 6.1.26: Win32Shutdown can return success and kill this process without
     # rebooting (dump 4FVGN94-1256). The marker is this boot's LastBoot time.
@@ -6503,6 +6637,9 @@ function Invoke-FbReboot {
         # 2026.05.13.2213f-reboot-ladder-optimization Bug A2: TimeoutSeconds=15 (was 60).
         $tier3Ok = Wait-FbOsShutdownEvidence -TierNumber 3 -TimeoutSeconds 15 -BaselineBootUpTime $baselineBootUp -TierLabel 'Restart-Computer-Force (2213f Bug A2: 15s watchdog reduced from 60s after dump evidence showed 100% wedge rate on test hardware)'
         if ($tier3Ok) { Write-FbLog 'Invoke-FbReboot Tier 3 watchdog confirms OS rebooted; exiting reboot ladder.' 'INFO'; return }
+        # Tier 3 returned without a reboot. Do not run Phase A/B again on
+        # this call. The next lines are Tier 4.
+        Write-FbLog 'Invoke-FbReboot Tier 3 did not restart Windows. Escalating to Tier 4 without another patient shutdown wait.' 'WARN'
     } while ($false)
 
     # ── Tier 4: NEW - WMI Win32_OperatingSystem.Win32Shutdown(Flags=6) ─
@@ -8771,10 +8908,16 @@ function Test-FbAndRepairTriggers {
         }
     }
 
-    # Repair Layer 4. Always run: 5.4.13 /Delete of live TNs left the
-    # next boot with no loop/splash tasks. Repair is additive (no
-    # delete) and registers Boot2 + AnyLogon siblings.
-    $needSchedRepair = $true
+    # Repair Layer 4 only when a probed task is missing or unhealthy.
+    # Reboot and watchdog callers still pass a context, but a healthy
+    # startup audit no longer recreates every task.
+    $needSchedRepair = (
+        $audit[$TaskName] -ne 'ok' -or
+        $audit[$LogonTaskName] -ne 'ok' -or
+        $audit[$splashWatcherTn] -ne 'ok' -or
+        $Context -eq 'pre-reboot' -or
+        $Context -match '(?i)watchdog'
+    )
     if ($needSchedRepair) {
         try {
             $repairedTasks = Repair-FbScheduledTasks -Context $Context
@@ -10620,6 +10763,10 @@ function Invoke-FbPreSysprepScrub {
     #>
     [CmdletBinding()]
     param()
+
+    # Pipeline is sealing; sticky reboot-ladder skip must not remain on
+    # a release box under State\ after sysprep.
+    try { Clear-FbSkipTier13Marker } catch {}
 
     # === LEGACY CONFIG KNOB (HARDCODED OFF in 2213t) ===
     # 2026.05.20.2213t inverted STEP 4's polarity per the 5/19/2026
@@ -15426,6 +15573,29 @@ function Invoke-FbOobeHandoff {
             Write-FbLog 'OOBE handoff (STAGE 1 gate): fb-im Start Hardware Checks. Skipping the update scan and running probes before any restart.' 'WARN'
         }
     }
+    # Same boot already scanned 0 offers (InstallsCompleted gate and/or
+    # final-check). A second online scan plus service reset only repeats
+    # that result. StrictMode-safe retrieval: unset script vars throw.
+    if (-not $skipConvergenceGate) {
+        $fbInfoEmptyThisBoot = $false
+        try {
+            $fbInfoVar = Get-Variable -Name 'FbInformationalScanEmptyThisBoot' -Scope Script -ErrorAction SilentlyContinue
+            if ($null -ne $fbInfoVar -and $null -ne $fbInfoVar.Value) {
+                $fbInfoEmptyThisBoot = [bool]$fbInfoVar.Value
+            }
+        } catch { $fbInfoEmptyThisBoot = $false }
+        $fbVerifiedEmpty = $false
+        try { $fbVerifiedEmpty = [bool](Test-FbVerifiedEmptyScan) } catch { $fbVerifiedEmpty = $false }
+        if ($fbInfoEmptyThisBoot -or $fbVerifiedEmpty) {
+            $skipConvergenceGate = $true
+            $script:FbStage1VerifiedEmpty = $true
+            if ($fbInfoEmptyThisBoot) {
+                Write-FbLog 'OOBE handoff (STAGE 1 gate): informational/final-check scan this boot returned 0 offers. Skipping the duplicate online scan.' 'INFO'
+            } else {
+                Write-FbLog 'OOBE handoff (STAGE 1 gate): verified-empty marker present. Skipping the duplicate online scan.' 'INFO'
+            }
+        }
+    }
     $script:FbStage1VerifiedEmpty = [bool]$skipConvergenceGate
 
     if (-not $skipConvergenceGate) {
@@ -17356,7 +17526,23 @@ try {
 $fbHwStillOpenForSplash = -not (Test-Path -LiteralPath (Join-Path $FbProgramDataFirstBase '.hardware-gate-complete'))
 try {
     if ((-not (Test-Path $CompleteMarker)) -or $fbHwStillOpenForSplash) {
-        Write-FbSplashLaunchDiagnostic -Context 'startup'
+        $fbRecentSplashDiag = $null
+        try {
+            $fbRecentSplashDiag = Get-ChildItem -LiteralPath $LogDir -Filter 'splash-diagnostic-*.log' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+        } catch { $fbRecentSplashDiag = $null }
+        $fbSplashDiagFresh = $false
+        try {
+            if ($fbRecentSplashDiag) {
+                $fbSplashDiagFresh = (((Get-Date) - $fbRecentSplashDiag.LastWriteTime).TotalMinutes -lt 10)
+            }
+        } catch { $fbSplashDiagFresh = $false }
+        if ($fbSplashDiagFresh) {
+            Write-FbLog 'Splash launch diagnostic skipped: a snapshot was written in the last 10 minutes.' 'INFO'
+        } else {
+            Write-FbSplashLaunchDiagnostic -Context 'startup'
+        }
     } else {
         Write-FbLog "Splash launch diagnostic (Bug LL) SKIPPED: completion marker present and hardware gate is complete." 'INFO'
     }
@@ -20367,6 +20553,13 @@ if ($script:DeferredStartupInstallsCompletedHandoff -and $script:InstallsComplet
         }
         $gateScanCount = ($gateScan | Measure-Object).Count
         Write-FbLog ("InstallsCompleted gate: informational scan returned {0} update(s) still on offer (not installed in this run)." -f $gateScanCount) 'INFO'
+        if ($gateScanCount -eq 0) {
+            $script:FbInformationalScanEmptyThisBoot = $true
+            Write-FbVerifiedEmptyScan -Reason 'installs-completed-gate'
+        } else {
+            $script:FbInformationalScanEmptyThisBoot = $false
+            Clear-FbVerifiedEmptyScan
+        }
     } catch {
         Write-FbLog ("InstallsCompleted gate: informational scan setup threw: {0}" -f $_.Exception.Message) 'WARN'
     }
@@ -21171,8 +21364,10 @@ if (Test-FbWuRebootRequired) {
 
 if ($finalCheckSucceeded -and $finalCount -eq 0) {
     Write-FbVerifiedEmptyScan -Reason 'final-check'
+    $script:FbInformationalScanEmptyThisBoot = $true
 } elseif ($finalCheckSucceeded) {
     Clear-FbVerifiedEmptyScan
+    $script:FbInformationalScanEmptyThisBoot = $false
 }
 
 if (-not $finalCheckSucceeded) {

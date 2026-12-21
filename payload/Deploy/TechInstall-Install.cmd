@@ -471,12 +471,12 @@ REM completed, so pausing here cannot block any finalization work.
 call :FB_TRACE "STEP7 waiting for user keypress before shutdown"
 call :FB_UI_RESOLVE
 if defined FB_UI_SCRIPT (
-    "!FB_UI_PS!" -NoProfile -ExecutionPolicy Bypass -File "!FB_UI_SCRIPT!" -Action Done -Text "Installation complete. Remove the USB drive." -Reason "Press any key to continue and shut down..." 2>nul
+    "!FB_UI_PS!" -NoProfile -ExecutionPolicy Bypass -File "!FB_UI_SCRIPT!" -Action Done -Text "You can safely remove the USB stick." -Reason "Press any key to shut down." 2>nul
 ) else (
     echo.
     echo ============================================================
-    echo   Installation complete. Remove the USB drive.
-    echo   Press any key to continue and shut down...
+    echo   You can safely remove the USB stick.
+    echo   Press any key to shut down.
     echo ============================================================
     echo.
 )

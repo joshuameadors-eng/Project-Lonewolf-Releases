@@ -944,10 +944,10 @@ try {
             $state.Status = 'done'
             foreach ($s in @($state.Steps)) { if ($s.State -ne 'fail') { $s.State = 'done' } }
             if ($state.Steps) { $state.Current = @($state.Steps).Count }
-            $msg = if ($Text) { $Text } else { 'Image application complete. Remove the USB drive.' }
+            $msg = if ($Text) { $Text } else { 'You can safely remove the USB stick.' }
             if ($Reason) { $msg += "`n" + $Reason }
             $state.Message = $msg
-            $state.Detail = 'Complete'
+            $state.Detail = 'Safe to remove USB'
             try { $state.ApplyPercent = $null } catch {}
             Update-FbUiOverallPercent $state
         }

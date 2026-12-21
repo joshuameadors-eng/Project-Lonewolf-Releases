@@ -627,6 +627,14 @@ $script:Fb2241SkipWwahostMinForThisTick = $false
 # error (including [Environment]::Exit from a hostile process) and
 # logs the type + stack trace before continuing.
 $script:SplashLogPath = 'C:\Windows\Setup\FirstBase\Logs\splash-ui.log'
+$script:FbSplashLastDisplayPhase = ''
+if (-not (Get-Command Write-FbSuperLog -ErrorAction SilentlyContinue)) {
+    $fbSuperId = $null
+    try { if ($PSScriptRoot) { $fbSuperId = Join-Path $PSScriptRoot 'FirstBaseBuildIdentity.ps1' } } catch {}
+    if ($fbSuperId -and (Test-Path -LiteralPath $fbSuperId)) {
+        try { . $fbSuperId } catch {}
+    }
+}
 
 function Write-SplashLog {
     param([string]$Msg, [string]$Level = 'INFO')
@@ -639,7 +647,23 @@ function Write-SplashLog {
             New-Item -ItemType Directory -Path $logDir -Force -ErrorAction SilentlyContinue | Out-Null
         }
         Add-Content -LiteralPath $script:SplashLogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+        try { Write-FbSuperLog -Category 'splash' -Message $Msg -Level $Level } catch {}
     } catch { }
+}
+
+function Write-FbSplashSuperPhase {
+    param($State, [string]$DisplayPhase)
+    try {
+        if ([string]$script:FbSplashLastDisplayPhase -eq [string]$DisplayPhase) { return }
+        $disk = ''
+        try { if ($State) { $disk = [string]$State.Phase } } catch {}
+        Write-FbSuperLog -Category 'splash-phase' -Message 'display phase' -Data @{
+            from = [string]$script:FbSplashLastDisplayPhase
+            to = [string]$DisplayPhase
+            diskPhase = $disk
+        }
+        $script:FbSplashLastDisplayPhase = [string]$DisplayPhase
+    } catch {}
 }
 
 # =====================================================================
@@ -1366,6 +1390,14 @@ try {
             <TextBlock Name="TopmostIndicatorText" Text="Always-on-top: ON" FontSize="12" Foreground="#FF22D3EE" FontWeight="SemiBold"/>
         </Border>
 
+        <!-- Image/Payload badge: sibling of MainPage so it does not shift the centered logo. -->
+        <Border Name="SplashIdentityHost" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Top"
+                Margin="220,10,0,0" Padding="8,4" Background="#CC050A12" BorderBrush="#FF4FC3F7"
+                BorderThickness="1" CornerRadius="6" Visibility="Collapsed" Panel.ZIndex="20">
+            <TextBlock Name="SplashIdentityText" Text="" FontSize="11" Foreground="#FF90CAF9"
+                       TextAlignment="Left" TextWrapping="Wrap" MaxWidth="200"/>
+        </Border>
+
         <!-- Main updates page -->
         <Grid Name="MainPage" Grid.Row="1">
             <Grid.RowDefinitions>
@@ -1373,14 +1405,14 @@ try {
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <StackPanel Grid.Row="0" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,4,0,14">
-                <Grid Name="LogoHost" Width="168" Height="168" HorizontalAlignment="Center" Cursor="Hand" ToolTip="Technician tools">
-                    <Ellipse Width="168" Height="168">
+            <StackPanel Grid.Row="0" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,0,0,8">
+                <Grid Name="LogoHost" Width="140" Height="140" HorizontalAlignment="Center" Cursor="Hand" ToolTip="Technician tools">
+                    <Ellipse Width="140" Height="140">
                         <Ellipse.Fill>
                             <ImageBrush x:Name="LogoBrush" Stretch="UniformToFill" Viewbox="0.06,0.06,0.88,0.88"/>
                         </Ellipse.Fill>
                     </Ellipse>
-                    <Ellipse Name="LogoRing" Width="168" Height="168" Stroke="#FF22D3EE" StrokeThickness="2.5">
+                    <Ellipse Name="LogoRing" Width="140" Height="140" Stroke="#FF22D3EE" StrokeThickness="2.5">
                         <Ellipse.Effect>
                             <DropShadowEffect x:Name="LogoGlowEffect" Color="#FF22D3EE" BlurRadius="0" ShadowDepth="0" Opacity="0"/>
                         </Ellipse.Effect>
@@ -2386,6 +2418,46 @@ try {
         $devBuildIndicator.Visibility = [System.Windows.Visibility]::Visible
         if ($devBuildIndicatorText) {
             $devBuildIndicatorText.Text = 'DEV'
+        }
+    }
+    $splashIdentityText = $window.FindName('SplashIdentityText')
+    $splashIdentityHost = $window.FindName('SplashIdentityHost')
+    if ($splashIdentityText) {
+        $idParts = New-Object System.Collections.Generic.List[string]
+        $imgDate = ''
+        $payVer = ''
+        if ($fbIdentity) {
+            try { $imgDate = [string]$fbIdentity.ImageBuildDate } catch { $imgDate = '' }
+            try { $payVer = [string]$fbIdentity.Script } catch { $payVer = '' }
+            if ([string]::IsNullOrWhiteSpace($imgDate)) {
+                try {
+                    $iv = [string]$fbIdentity.ImageVersion
+                    if ($iv -and (Get-Command -Name Get-FbImageVersionStampYmd -ErrorAction SilentlyContinue)) {
+                        $imgDate = [string](Get-FbImageVersionStampYmd -ImageVersion $iv)
+                    } elseif ($iv -match '(\d{8})T\d{6}Z$') {
+                        $d = $Matches[1]
+                        $imgDate = ('{0}-{1}-{2}' -f $d.Substring(0, 4), $d.Substring(4, 2), $d.Substring(6, 2))
+                    }
+                } catch { $imgDate = '' }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($payVer)) {
+            try {
+                if ($FirstBasePayloadRevision -and $FirstBasePayloadRevision -ne 'unknown') {
+                    $payVer = [string]$FirstBasePayloadRevision
+                } elseif ($FirstBaseProductVersion) {
+                    $payVer = [string]$FirstBaseProductVersion
+                }
+            } catch {}
+        }
+        if ([string]::IsNullOrWhiteSpace($payVer)) {
+            try { $payVer = [string]$script:ThisScriptVersion } catch {}
+        }
+        if (-not [string]::IsNullOrWhiteSpace($imgDate)) { [void]$idParts.Add(('Image {0}' -f $imgDate.Trim())) }
+        if (-not [string]::IsNullOrWhiteSpace($payVer)) { [void]$idParts.Add(('Payload {0}' -f $payVer.Trim())) }
+        if ($idParts.Count -gt 0) {
+            $splashIdentityText.Text = ($idParts -join [Environment]::NewLine)
+            if ($splashIdentityHost) { $splashIdentityHost.Visibility = [System.Windows.Visibility]::Visible }
         }
     }
 } catch {}
@@ -3495,10 +3567,12 @@ function Resolve-FbSplashDisplayPhase {
         return 'Checking'
     }
     $stateMsg = [string]$State.Message
-    if (($phase -eq 'Rebooting' -or $phase -eq 'restart-for-checks') -and $stateMsg -match '(?i)settle|waiting for windows') {
+    # Rebooting / restart-for-checks always stay Restarting on STATUS.
+    # Do not downgrade to Waiting when the message mentions settle.
+    if ($phase -eq 'Rebooting' -or $phase -eq 'restart-for-checks') {
         $script:FbSplashCompletedLatch = $false
         $script:FbSplashLastStatusUpdatedAt = $updatedAt
-        return 'Waiting'
+        return $phase
     }
     if (Test-FbSplashAuditStatusPhase -Phase $phase) {
         $script:FbSplashCompletedLatch = $false
@@ -3508,6 +3582,12 @@ function Resolve-FbSplashDisplayPhase {
         if (($phase -eq 'Waiting' -or $phase -eq 'preparing-handoff') -and
             $stateMsg -match '(?i)seal|sysprep|opening windows setup|opening firmware') {
             return 'Sealing'
+        }
+        # Pre-HW CBS settle used Phase=Waiting with "hardware checks" copy.
+        # Prefer HardwareChecks so STATUS is not Waiting while the gate is next.
+        if (($phase -eq 'Waiting' -or $phase -eq 'preparing-handoff') -and
+            $stateMsg -match '(?i)hardware check') {
+            return 'HardwareChecks'
         }
         return $phase
     }
@@ -3566,11 +3646,19 @@ function Get-FbSplashHandoffCopyForPhase {
             $copy.Warning = ''
         }
         '^(Waiting|preparing-handoff)$' {
-            $copy.Eyebrow = 'WAITING'
-            $copy.Header  = 'Waiting for Windows'
-            $copy.Detail  = 'Hardware checks are next.'
-            $copy.Status  = 'Waiting'
-            $copy.Warning = ''
+            if ($Message -match '(?i)hardware check') {
+                $copy.Eyebrow = 'HARDWARE'
+                $copy.Header  = 'Hardware checks'
+                $copy.Detail  = 'Windows is settling, then Wi-Fi, camera, and sound run.'
+                $copy.Status  = 'Checking hardware'
+                $copy.Warning = ''
+            } else {
+                $copy.Eyebrow = 'WAITING'
+                $copy.Header  = 'Waiting for Windows'
+                $copy.Detail  = 'Hardware checks are next.'
+                $copy.Status  = 'Waiting'
+                $copy.Warning = ''
+            }
         }
         '^(restart-for-checks)$' {
             $copy.Eyebrow = 'RESTARTING'
@@ -3876,7 +3964,16 @@ function Show-FbSplashStatusNotice {
         } catch {}
         Start-FbSplashNoticeMotion -Kind $Kind
     }
-    if ($Countdown) { Start-FbSplashSettleCountdown -Seconds $CountdownSeconds }
+    if ($Countdown -and $Kind -eq 'Restart') {
+        # Remaining time comes from the loop message on each tick. Do not
+        # run a local countdown that drifts from elapsed Ns / Ms.
+        try { if ($script:FbSplashSettleTimer) { $script:FbSplashSettleTimer.Stop() } } catch {}
+        $script:FbSplashSettleTimer = $null
+        $left = [Math]::Max(0, [int]$CountdownSeconds)
+        $m = [int][math]::Floor($left / 60)
+        $s = $left % 60
+        if ($statusNoticeTimer) { $statusNoticeTimer.Text = ('{0}:{1:D2}' -f $m, $s) }
+    } elseif ($Countdown) { Start-FbSplashSettleCountdown -Seconds $CountdownSeconds }
     elseif ($Kind -ne 'Settle') {
         try { if ($script:FbSplashSettleTimer) { $script:FbSplashSettleTimer.Stop() } } catch {}
         $script:FbSplashSettleTimer = $null
@@ -4092,6 +4189,13 @@ function Get-FbSplashSafeActivityMessage {
     }
     $t = $t -replace '(?i)\bKB\d{4,}\b', 'an update'
     return (($t -replace '\s{2,}', ' ').Trim())
+}
+
+function Test-FbSplashLiveUpdateStatus {
+    # Verifying keeps these rows. Completed/Done is cleared off the list.
+    param([string]$Status)
+    $s = if ([string]::IsNullOrWhiteSpace($Status)) { '' } else { $Status.Trim() }
+    return [bool]($s -match '(?i)^(Downloading|Installing|Reapplying|Retry next boot|Retrying)\b')
 }
 
 function Get-FbSplashRowStatusForPhase {
@@ -4500,12 +4604,29 @@ function Set-FbSplashStatusSurfaceFromPhase {
         return
     }
     if ($displayPhase -match '^(?i)(Rebooting|restart-for-checks)$') {
-        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Restarting' -Detail '' -Spinner -Accent '#FF4FC3F7'
+        $remain = $null
+        if ($stateMsg -match 'elapsed\s+(\d+)s\s*/\s*(\d+)s') {
+            $remain = [Math]::Max(0, ([int]$Matches[2] - [int]$Matches[1]))
+        }
+        if ($null -ne $remain) {
+            Show-FbSplashStatusNotice -Kind 'Restart' -Title 'Restarting' -Detail '' -Spinner -Countdown -CountdownSeconds $remain -Accent '#FF4FC3F7'
+        } else {
+            Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Restarting' -Detail '' -Spinner -Accent '#FF4FC3F7'
+        }
+        return
+    }
+    if ($displayPhase -match '^(?i)(Startup|Preparing)$') {
+        Show-FbSplashStatusNotice -Kind 'Boot' -Title 'Checking for updates' -Detail '' -Spinner -Accent '#FF4FC3F7'
         return
     }
     if ($displayPhase -match '^(?i)(Verifying|FinalCheck)$') {
-        # Never keep the previous pass cards under Verifying.
-        Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying updates' -Detail '' -Spinner -Accent '#FF22D3EE'
+        # In-flight rows stay on the list. Completed rows are cleared by hydrate.
+        if (-not $HasRows) {
+            Show-FbSplashStatusNotice -Kind 'Check' -Title 'Verifying updates' -Detail '' -Spinner -Accent '#FF22D3EE'
+        } else {
+            try { Hide-FbSplashStatusNotice } catch {}
+            try { Clear-FbSplashHandoffLayout } catch {}
+        }
         return
     }
     if ($displayPhase -match '^(?i)(Checking|Scanning)$') {
@@ -4546,11 +4667,21 @@ function Invoke-FbSplashHydrateFromDisk {
             $script:FbSplashCardSig = $null
         }
         $displayPhase = Resolve-FbSplashDisplayPhase -State $state
+        try { Write-FbSplashSuperPhase -State $state -DisplayPhase $displayPhase } catch {}
         $stateMsg = [string]$state.Message
         Set-FbSplashPassStatus -Text (Get-FbSplashShortStatusLine -PhaseOrPass $displayPhase) -Phase $displayPhase -Message $stateMsg
-        $fbHasRows = @($state.Updates).Count -gt 0
+        $liveUpdates = @($state.Updates | Where-Object { $_ -and (Test-FbSplashLiveUpdateStatus -Status ([string]$_.Status)) })
+        $isVerify = $displayPhase -match '^(?i)(Verifying|FinalCheck)$'
+        $fbHasRows = if ($isVerify) { $liveUpdates.Count -gt 0 } else { @($state.Updates).Count -gt 0 }
         Set-FbSplashStatusSurfaceFromPhase -DisplayPhase $displayPhase -Message $stateMsg -PriorBoot:([bool]$state.PriorBoot) -HasRows $fbHasRows
-        if ($displayPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Rebooting|restart-for-checks)$') {
+        if ($isVerify) {
+            # Drop Completed/Done. Keep Downloading, Installing, Reapplying, Retry next boot.
+            if ($liveUpdates.Count -gt 0) {
+                Set-FbSplashUpdatesContent -Items $liveUpdates
+            } else {
+                Set-FbSplashUpdatesContent -Items @() -KeepEmpty
+            }
+        } elseif ($displayPhase -notmatch '^(?i)(Checking|Scanning|Startup|Preparing|Rebooting|restart-for-checks)$') {
             if (@($state.Updates).Count -gt 0) {
                 Set-FbSplashUpdatesContent -Items $state.Updates
             } else {
@@ -4565,7 +4696,7 @@ function Invoke-FbSplashHydrateFromDisk {
             $keepPhase = Resolve-FbSplashDisplayPhase -State $state
             Set-FbSplashPassStatus -Text (Get-FbSplashShortStatusLine -PhaseOrPass $keepPhase) -Phase $keepPhase -Message ([string]$state.Message)
         }
-        if ($keepPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Rebooting|restart-for-checks)$') {
+        if ($keepPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Startup|Preparing|Rebooting|restart-for-checks)$') {
             Set-FbSplashUpdatesContent -Items $script:FbSplashLastKnownUpdates
         }
         return
@@ -4809,7 +4940,10 @@ function Update-FbSplashUpdateCards {
 }
 
 function Set-FbSplashUpdatesContent {
-    param([object[]]$Items)
+    param(
+        [object[]]$Items,
+        [switch]$KeepEmpty
+    )
     $list = @()
     if ($null -ne $Items) { $list = @($Items) }
     if (($script:FbSplashOsCurrentFeatureRank -gt 0) -and $list.Count -gt 0) {
@@ -4817,6 +4951,8 @@ function Set-FbSplashUpdatesContent {
     }
     if ($list.Count -gt 0) {
         $script:FbSplashLastKnownUpdates = $list
+    } elseif ($KeepEmpty) {
+        $script:FbSplashLastKnownUpdates = @()
     } elseif (-not $script:FbSplashHandoffLayoutActive -and @($script:FbSplashLastKnownUpdates).Count -gt 0) {
         $list = @($script:FbSplashLastKnownUpdates)
     }
@@ -5019,11 +5155,12 @@ $timer.Add_Tick({
             $script:FbSplashCardSig = $null
         }
         $displayPhase = Resolve-FbSplashDisplayPhase -State $state
+        try { Write-FbSplashSuperPhase -State $state -DisplayPhase $displayPhase } catch {}
         $stateMsg = [string]$state.Message
         Set-FbSplashPassStatus -Text (Get-FbSplashShortStatusLine -PhaseOrPass $displayPhase) -Phase $displayPhase -Message $stateMsg
         $fbHasRows = @($state.Updates).Count -gt 0
         Set-FbSplashStatusSurfaceFromPhase -DisplayPhase $displayPhase -Message $stateMsg -PriorBoot:([bool]$state.PriorBoot) -HasRows $fbHasRows
-        if ($displayPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Rebooting|restart-for-checks)$') {
+        if ($displayPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Startup|Preparing|Rebooting|restart-for-checks)$') {
             if (@($state.Updates).Count -gt 0) {
                 Set-FbSplashUpdatesContent -Items $state.Updates
             } else {
@@ -5043,7 +5180,7 @@ $timer.Add_Tick({
         } else {
             Clear-FbSplashHandoffLayout
         }
-        if ($fallbackPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Rebooting|restart-for-checks)$') {
+        if ($fallbackPhase -notmatch '^(?i)(Verifying|FinalCheck|Checking|Scanning|Startup|Preparing|Rebooting|restart-for-checks)$') {
             Set-FbSplashUpdatesContent -Items @($script:FbSplashLastKnownUpdates)
         }
     }

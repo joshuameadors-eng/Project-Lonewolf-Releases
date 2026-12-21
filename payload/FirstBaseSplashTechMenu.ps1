@@ -464,21 +464,27 @@ function Update-FbSplashRadialItemPositions {
     $script:FbSplashRadialLogoX = $cx
     $script:FbSplashRadialLogoY = $cy
     $compact = [bool]$script:Preview
-    $orbit = 172.0
+    # Orbit scales from logo size so a smaller LogoHost keeps the radial
+    # chips close without clipping the top edge.
+    $logoSize = 140.0
+    try {
+        if ($logo.ActualWidth -gt 40) { $logoSize = [double]$logo.ActualWidth }
+    } catch {}
+    $orbit = [Math]::Max(150.0, ($logoSize * 1.15))
     $halfW = 40.0
     $halfCircle = 34.0
     $btnW = 80.0
     $btnH = 104.0
-    $minY = 48.0
+    $minY = 40.0
     if ($compact) {
         # Smaller chips on the side and lower arc. The logo sits near the top
         # of the design canvas, so a full circle clips through the top edge.
-        $orbit = 118.0
+        $orbit = [Math]::Max(100.0, ($logoSize * 0.85))
         $halfW = 24.0
         $halfCircle = 13.0
         $btnW = 48.0
         $btnH = 42.0
-        $minY = 52.0
+        $minY = 48.0
     }
     $maxX = [double]$canvas.ActualWidth
     $maxY = [double]$canvas.ActualHeight

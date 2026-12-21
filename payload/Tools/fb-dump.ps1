@@ -622,6 +622,11 @@ try {
     if (Test-Path -LiteralPath $fbBase) {
         if (Test-Path -LiteralPath $fbLogs) {
             & robocopy $fbLogs "$FbDest\Logs" /E /R:1 /W:1 /NP /NJH /NJS /COPY:DAT 2>$null | Out-Null
+            $superSrc = Join-Path $fbLogs 'Super'
+            if (Test-Path -LiteralPath $superSrc) {
+                $null = New-Item -ItemType Directory -Path "$FbDest\Logs\Super" -Force -ErrorAction SilentlyContinue
+                & robocopy $superSrc "$FbDest\Logs\Super" /E /R:1 /W:1 /NP /NJH /NJS /COPY:DAT 2>$null | Out-Null
+            }
             Get-ChildItem -LiteralPath $fbLogs -Force -File -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -like 'WU-*.log' -or $_.Name -like 'splash-*.log' } |
                 ForEach-Object {

@@ -509,3 +509,122 @@ function Get-FbBuildIdentityForScript {
 
     return (Get-FbBuildIdentity -PayloadRoot $roots)
 }
+
+$script:FbSuperLogEnabled = $null
+$script:FbSuperLogPath = $null
+
+function Test-FbSuperLogEnabled {
+    if ($null -ne $script:FbSuperLogEnabled) { return [bool]$script:FbSuperLogEnabled }
+    $enabled = $false
+    try {
+        # Authoritative gate: LW_VERSION.json must stamp destage/channel=destage.
+        # A stale .dev-build alone must not arm SuperLog on a release stick.
+        $lwCandidates = New-Object System.Collections.Generic.List[string]
+        if ($PSScriptRoot) {
+            [void]$lwCandidates.Add((Join-Path $PSScriptRoot 'LW_VERSION.json'))
+            try {
+                $parent = Split-Path -Path $PSScriptRoot -Parent
+                if ($parent) { [void]$lwCandidates.Add((Join-Path $parent 'LW_VERSION.json')) }
+            } catch {}
+        }
+        [void]$lwCandidates.Add('C:\Windows\Setup\FirstBase\LW_VERSION.json')
+        $sawLw = $false
+        foreach ($lw in @($lwCandidates)) {
+            if ([string]::IsNullOrWhiteSpace($lw) -or -not (Test-Path -LiteralPath $lw)) { continue }
+            $sawLw = $true
+            try {
+                $j = Get-Content -LiteralPath $lw -Raw -ErrorAction Stop | ConvertFrom-Json
+                if (Test-FbStampIsDestage $j) { $enabled = $true }
+                else { $enabled = $false }
+                break
+            } catch {
+                $enabled = $false
+            }
+        }
+        if (-not $sawLw) {
+            # No stamp file: only arm when a destage .dev-build marker is present.
+            foreach ($marker in @(
+                    'C:\Windows\Setup\FirstBase\.dev-build',
+                    'C:\Windows\Setup\FirstBase\WUPayload\.dev-build'
+                )) {
+                if (-not (Test-Path -LiteralPath $marker)) { continue }
+                try {
+                    $body = Get-Content -LiteralPath $marker -Raw -ErrorAction Stop
+                    if ($body -match '(?im)^\s*destage\s*=\s*(1|true|yes)\s*$' -or $body -match '(?im)^\s*channel\s*=\s*destage\s*$') {
+                        $enabled = $true
+                    }
+                } catch {}
+                break
+            }
+        }
+    } catch {
+        $enabled = $false
+    }
+    $script:FbSuperLogEnabled = $enabled
+    return [bool]$enabled
+}
+
+function Write-FbSuperLog {
+    param(
+        [string]$Message = '',
+        [string]$Category = 'general',
+        [hashtable]$Data = $null,
+        [string]$Level = 'INFO'
+    )
+    try {
+        if (-not (Test-FbSuperLogEnabled)) { return }
+        $dir = 'C:\Windows\Setup\FirstBase\Logs\Super'
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+        $rid = ''
+        try { if ($script:FbRunId) { $rid = [string]$script:FbRunId } } catch {}
+        if ([string]::IsNullOrWhiteSpace($script:FbSuperLogPath)) {
+            $safe = ($rid -replace '[^\w\-]', '_')
+            if ([string]::IsNullOrWhiteSpace($safe)) { $safe = ('p{0}' -f $PID) }
+            $script:FbSuperLogPath = Join-Path $dir ('super-{0}.jsonl' -f $safe)
+        }
+        $rec = [ordered]@{
+            ts       = [DateTimeOffset]::Now.ToString('o')
+            level    = $Level
+            category = $Category
+            runId    = $(if ([string]::IsNullOrWhiteSpace($rid)) { 'unset' } else { $rid })
+            pid      = $PID
+            message  = $Message
+        }
+        if ($Data -and $Data.Count -gt 0) {
+            $dataObj = [ordered]@{}
+            foreach ($k in @($Data.Keys)) {
+                $dataObj[[string]$k] = $Data[$k]
+            }
+            $rec['data'] = [pscustomobject]$dataObj
+        }
+        $json = ($rec | ConvertTo-Json -Compress -Depth 6)
+        [System.IO.File]::AppendAllText($script:FbSuperLogPath, ($json + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Clear-FbSuperLogs {
+    $removed = 0
+    $superDir = 'C:\Windows\Setup\FirstBase\Logs\Super'
+    if (Test-Path -LiteralPath $superDir) {
+        Get-ChildItem -LiteralPath $superDir -Force -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                $removed++
+            } catch {}
+        }
+    }
+    $logDir = 'C:\Windows\Setup\FirstBase\Logs'
+    if (Test-Path -LiteralPath $logDir) {
+        Get-ChildItem -LiteralPath $logDir -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -like 'super-*.log' -or $_.Name -like 'super-*.jsonl'
+        } | ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                $removed++
+            } catch {}
+        }
+    }
+    return $removed
+}

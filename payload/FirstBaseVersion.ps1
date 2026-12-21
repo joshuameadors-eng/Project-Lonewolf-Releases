@@ -66,17 +66,17 @@ $FirstBaseScriptVersion = @{
 
     'Build-UsbStick.ps1'               = '1.1.0'
 
-    'Invoke-WindowsUpdateLoop.ps1'       = '1.0.72'
+    'Invoke-WindowsUpdateLoop.ps1'       = '1.0.80'
 
     'SetupComplete.cmd'                = '1.0.16'
 
 
 
-    'FirstBaseWuEngine.ps1'            = '1.0.13'
+    'FirstBaseWuEngine.ps1'            = '1.0.14'
 
 
 
-    'Show-UpdateProgress.ps1'          = '3.0.45'
+    'Show-UpdateProgress.ps1'          = '3.0.50'
 
 
 
@@ -107,7 +107,7 @@ $FirstBaseScriptVersion = @{
 
     'FirstBaseHandoffSplash.ps1'        = '1.0.5'
 
-    'FirstBaseOpenSettingsAndFinish.ps1' = '1.1.15'
+    'FirstBaseOpenSettingsAndFinish.ps1' = '1.1.17'
 
     'FirstBaseHardwareCheck.ps1'        = '1.0.8'
     'Install-FbMicrosoftEdge.ps1'       = '1.0.1'

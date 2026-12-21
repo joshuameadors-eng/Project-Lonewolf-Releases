@@ -1,4 +1,4 @@
-# Offline Windows cumulative (LCU) servicing for Image Ready.
+﻿# Offline Windows cumulative (LCU) servicing for Image Ready.
 # DISM cannot mount install*.swm. Reunite to install.wim, Add-WindowsPackage, then re-split.
 # Windows 11 24H2+ catalog LCUs are combined SSU+LCU packages. A separate SSU is applied first when the catalog lists one.
 
@@ -64,6 +64,9 @@ function Test-LwInstallLcuBehind {
 }
 
 function Test-LwInstallImageRefreshNeeded {
+    # Copy install*.swm only when the stick image calendar date is older than
+    # staging. Same imageVersion, same-day stamps, missing dates, KB, and OS
+    # build alone do not refresh the image.
     param(
         [string] $StickImageVersion = '',
         [string] $StickImageBuildDate = '',
@@ -74,11 +77,12 @@ function Test-LwInstallImageRefreshNeeded {
         [string] $CurrentKb = '',
         [string] $CurrentBuild = ''
     )
-    if (Test-LwInstallLcuBehind -StickKb $StickKb -StickBuild $StickBuild -CurrentKb $CurrentKb -CurrentBuild $CurrentBuild) {
-        return $true
-    }
     $stickIv = [string]$StickImageVersion
     $curIv = [string]$CurrentImageVersion
+    if (-not [string]::IsNullOrWhiteSpace($stickIv) -and -not [string]::IsNullOrWhiteSpace($curIv) -and
+        ($stickIv -eq $curIv)) {
+        return $false
+    }
     $stickYmd = [string]$StickImageBuildDate
     if ([string]::IsNullOrWhiteSpace($stickYmd) -and $stickIv -and
         (Get-Command -Name Get-LWImageVersionBuildDateYmd -ErrorAction SilentlyContinue)) {
@@ -89,23 +93,14 @@ function Test-LwInstallImageRefreshNeeded {
         (Get-Command -Name Get-LWImageVersionBuildDateYmd -ErrorAction SilentlyContinue)) {
         $curYmd = [string](Get-LWImageVersionBuildDateYmd -ImageVersion $curIv)
     }
-    if (-not [string]::IsNullOrWhiteSpace($curIv)) {
-        if ([string]::IsNullOrWhiteSpace($stickIv)) { return $true }
-        if ($stickIv -ne $curIv) {
-            if (Get-Command -Name Get-LWImageVersionFamily -ErrorAction SilentlyContinue) {
-                $sf = [string](Get-LWImageVersionFamily -ImageVersion $stickIv)
-                $cf = [string](Get-LWImageVersionFamily -ImageVersion $curIv)
-                if ($sf -and $cf -and ($sf -eq $cf)) { return $true }
-                return $false
-            }
-            return $true
-        }
+    # No proof the stick is older → leave install*.swm alone.
+    if ([string]::IsNullOrWhiteSpace($curYmd) -or [string]::IsNullOrWhiteSpace($stickYmd)) {
+        return $false
     }
-    if ((Get-Command -Name Compare-LWImageBuildDateYmd -ErrorAction SilentlyContinue) -and
-        (Compare-LWImageBuildDateYmd -Left $stickYmd -Right $curYmd) -lt 0) {
-        return $true
+    if (Get-Command -Name Compare-LWImageBuildDateYmd -ErrorAction SilentlyContinue) {
+        return ((Compare-LWImageBuildDateYmd -Left $stickYmd -Right $curYmd) -lt 0)
     }
-    return $false
+    return ($stickYmd -lt $curYmd)
 }
 
 function Get-LwCatalogUpdates {

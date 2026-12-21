@@ -8,7 +8,7 @@ title FirstBase - For Internal Use Only - WinPE
 ::  Intentionally QUIET: no banner or per-step console chatter (all status goes to %FBLOG%).
 ::  TechInstall.cmd renders its own progress; startnet only speaks on a fatal not-found.
 
-set "FB_STARTNET_REV=2026-10-08.1"
+set "FB_STARTNET_REV=2026-12-18.2"
 
 if /I "%~1"=="--scan-test" (
     set "FBTECH="
@@ -47,103 +47,48 @@ set "FBLOG=%FB_TMPD%\FirstBase-winpe.log"
 echo [%DATE% %TIME%] WinPE-Startnet.cmd started rev=%FB_STARTNET_REV% > "%FBLOG%" 2>nul
 echo [%DATE% %TIME%] SystemRoot=%SystemRoot% TEMP=%TEMP% FBLOG=%FBLOG% >> "%FBLOG%" 2>nul
 
-REM Paint WinPeUi from boot.wim (X:\FirstBase\WinPeUi) before wpeinit so the operator
-REM never sits on an empty PE console while networking/USB come up.
-call :FB_LAUNCH_WINPE_UI_X
+REM Snapdragon-safe bootstrap:
+REM - Do NOT launch WinPeUi until TechInstall is found (fullscreen splash hid hangs).
+REM - Do NOT run diskpart/mountvol/where/tasklist before a simple letter scan
+REM   (those calls hang forever when USB-C/XHCI PnP is wedged).
+REM - Console stays visible via winpeshl: cmd /k startnet.cmd
+echo.
+echo  FirstBase startnet rev=%FB_STARTNET_REV%
+echo  Log: %FBLOG%
+echo  Scanning drive letters for TechInstall (no diskpart/wpeinit yet)...
+echo [%DATE% %TIME%] hang-safe scan begin >> "%FBLOG%" 2>nul
 
-echo [%DATE% %TIME%] Running wpeinit... >> "%FBLOG%" 2>nul
-wpeinit >nul 2>&1
-echo [%DATE% %TIME%] wpeinit exit: %ERRORLEVEL% >> "%FBLOG%" 2>nul
-
-REM Optional debug pause
-for %%P in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
-    set "_FB_PAUSE_FND=0"
-    (for /f "delims=" %%Q in ('dir /b "%%P:\FirstBase-PAUSE.txt" 2^>nul') do set "_FB_PAUSE_FND=1") 2>nul
-    if "!_FB_PAUSE_FND!"=="1" (
-        echo [FirstBase-PAUSE] Debug shell. Remove FirstBase-PAUSE.txt when done.
-        cmd.exe /k
-    )
-)
-
-REM ========================================================
-REM  UEFI preflight - Secure Boot + RAID detection (silent on the console;
-REM  Invoke-FbUefiPreflight.ps1 logs to %FBLOG% and only prints if it must
-REM  reboot to firmware to fix a real problem).
-REM ========================================================
-:PREFLIGHT_UEFI_CHECK
-if /I "%FIRSTBASE_SKIP_PREFLIGHT%"=="1" (
-    echo [%DATE% %TIME%] PREFLIGHT: bypassed (FIRSTBASE_SKIP_PREFLIGHT=1) >> "%FBLOG%" 2>nul
-    goto :PREFLIGHT_DONE
-)
-
-set "FB_PFPS="
-if exist "X:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" set "FB_PFPS=X:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-if not defined FB_PFPS (
-    echo [%DATE% %TIME%] PREFLIGHT: powershell.exe not found - skipping >> "%FBLOG%" 2>nul
-    goto :PREFLIGHT_DONE
-)
-
-set "FB_PFSCRIPT=X:\Windows\System32\Invoke-FbUefiPreflight.ps1"
-if not exist "%FB_PFSCRIPT%" (
-    echo [%DATE% %TIME%] PREFLIGHT: Invoke-FbUefiPreflight.ps1 not in boot.wim - skipping >> "%FBLOG%" 2>nul
-    goto :PREFLIGHT_DONE
-)
-
-echo [%DATE% %TIME%] PREFLIGHT: running UEFI pre-flight checks >> "%FBLOG%" 2>nul
-"%FB_PFPS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB_PFSCRIPT%" -LogFile "%FBLOG%"
-set "FB_PFEC=%ERRORLEVEL%"
-if %FB_PFEC% EQU 1 (
-    echo [%DATE% %TIME%] PREFLIGHT: reboot to UEFI in progress >> "%FBLOG%" 2>nul
-    exit /b 1
-)
-
-:PREFLIGHT_DONE
-echo [%DATE% %TIME%] PREFLIGHT: checks passed >> "%FBLOG%" 2>nul
-
-REM ========================================================
-REM  Locate FirstBase\Deploy\TechInstall.cmd.
-REM  The file is on the USB (Windows shows it as D:\FirstBase\Deploy\TechInstall.cmd)
-REM  but Snapdragon WinPE often never letters that volume, and FirstBase is
-REM  Hidden+System. `if exist` plus one diskpart script that stops on the first
-REM  missing volume index both miss it, so startnet prints "not found on any
-REM  volume" and never copies a log onto the stick.
-REM  dir /a-d sees hidden and system files. mountvol letters volumes that have
-REM  no mount point. Each diskpart assign is its own script so one gap cannot
-REM  skip the USB. The WinPE log is written to a visible FirstBase-Logs folder
-REM  before TechInstall.cmd is called.
-REM ========================================================
-echo [%DATE% %TIME%] scan pass 1: probing drive letters A-Z >> "%FBLOG%" 2>nul
-call :FB_SCAN
-if defined FBTECH goto :FOUND_TECH
-
-echo [%DATE% %TIME%] scan pass 1 empty - lettering volumes that WinPE left unmounted >> "%FBLOG%" 2>nul
-set "FB_DISKPART="
-if exist "X:\Windows\System32\diskpart.exe"        set "FB_DISKPART=X:\Windows\System32\diskpart.exe"
-if not defined FB_DISKPART if exist "%SystemRoot%\System32\diskpart.exe" set "FB_DISKPART=%SystemRoot%\System32\diskpart.exe"
-if not defined FB_DISKPART for /f "delims=" %%Q in ('where diskpart 2^>nul') do if not defined FB_DISKPART set "FB_DISKPART=%%~fQ"
-if not defined FB_DISKPART set "FB_DISKPART=diskpart"
-echo [%DATE% %TIME%] FB_DISKPART=!FB_DISKPART! >> "%FBLOG%" 2>nul
-call :FB_LETTER_VOLUMES
-call :FB_SCAN
-if defined FBTECH goto :FOUND_TECH
+call :FB_PAUSE_IF_MARKED pre-scan
 
 set /a FB_TRY=0
-:FIND_TECH
+:FIND_TECH_SAFE
 set /a FB_TRY+=1
+echo  scan !FB_TRY!/10...
 echo [%DATE% %TIME%] scan attempt !FB_TRY! >> "%FBLOG%" 2>nul
-ping -n 3 127.0.0.1 >nul
-call :FB_RESCAN
-call :FB_MOUNT_UNLETTERED
 call :FB_SCAN
-if defined FBTECH goto :FOUND_TECH
-if !FB_TRY! LSS 8 goto :FIND_TECH
-
-echo [%DATE% %TIME%] FATAL: TechInstall.cmd not found after lettering volumes. >> "%FBLOG%" 2>nul
-echo.
-echo  FATAL: FirstBase - TechInstall.cmd not found on any volume.
-echo  See WinPE log: %FBLOG%
 call :FB_PERSIST_ANY
-echo  A debug shell follows so the volume table can be inspected (list volume via diskpart).
+if defined FBTECH goto :FOUND_TECH
+ping -n 3 127.0.0.1 >nul
+if !FB_TRY! LSS 10 goto :FIND_TECH_SAFE
+
+REM Last resort: short wpeinit, then one more letter-only scan. Still no diskpart.
+echo  TechInstall not found. Trying brief wpeinit (20s), then rescan...
+echo [%DATE% %TIME%] brief wpeinit start >> "%FBLOG%" 2>nul
+start "FbWpeInit" /b wpeinit.exe >nul 2>&1
+ping -n 21 127.0.0.1 >nul
+taskkill /IM wpeinit.exe /F >nul 2>&1
+echo [%DATE% %TIME%] brief wpeinit done >> "%FBLOG%" 2>nul
+call :FB_SCAN
+call :FB_PERSIST_ANY
+if defined FBTECH goto :FOUND_TECH
+
+echo [%DATE% %TIME%] FATAL: TechInstall.cmd not found (hang-safe path). >> "%FBLOG%" 2>nul
+call :FB_PERSIST_ANY
+echo.
+echo  FATAL: FirstBase - TechInstall.cmd not found on any lettered volume.
+echo  USB may not be lettered (Snapdragon USB-C/XHCI). Log: %FBLOG%
+echo  Try: dir D:\FirstBase\Deploy   and   mountvol
+echo  Debug shell follows.
 cmd.exe /k
 exit /b 1
 
@@ -172,29 +117,45 @@ if not errorlevel 1 set "FBTECH=%~1"
 goto :eof
 
 :FB_LETTER_VOLUMES
-call :FB_RESCAN
+REM Prefer mountvol first. Blind diskpart "select volume N / assign" can hang forever
+REM on Snapdragon when USB-C/XHCI is down (Surface filter packs on Dell/HP).
+echo [%DATE% %TIME%] letter: mountvol pass >> "%FBLOG%" 2>nul
 call :FB_MOUNT_UNLETTERED
-set "FB_DPSCRIPT=%FB_TMPD%\fb-assign-one.txt"
-for %%V in (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25) do (
-    >"%FB_DPSCRIPT%" echo select volume %%V
-    >>"%FB_DPSCRIPT%" echo assign
-    "!FB_DISKPART!" /s "%FB_DPSCRIPT%" >nul 2>&1
-)
-del "%FB_DPSCRIPT%" >nul 2>&1
-echo [%DATE% %TIME%] Volume table after letter assignment: >> "%FBLOG%" 2>nul
-(echo list volume) > "%FB_DPSCRIPT%" 2>nul
-"!FB_DISKPART!" /s "%FB_DPSCRIPT%" >> "%FBLOG%" 2>&1
-del "%FB_DPSCRIPT%" >nul 2>&1
+call :FB_DISKPART_TIMEOUT
 goto :eof
 
-:FB_RESCAN
+:FB_DISKPART_TIMEOUT
+REM One short automount/rescan/list. Never loop select-volume 0-25 synchronously.
 set "FB_DPSCRIPT=%FB_TMPD%\fb-rescan.txt"
 (
     echo automount enable
     echo rescan
+    echo list volume
 ) > "%FB_DPSCRIPT%" 2>nul
-"!FB_DISKPART!" /s "%FB_DPSCRIPT%" >> "%FBLOG%" 2>&1
+set "FB_DP_OUT=%FB_TMPD%\fb-diskpart.out"
+del "%FB_DP_OUT%" >nul 2>&1
+start "FbDiskPart" /b cmd /c ""!FB_DISKPART!" /s "%FB_DPSCRIPT%" > "%FB_DP_OUT%" 2>&1"
+set /a FB_DP_WAIT=0
+:FB_DP_WAIT_LOOP
+ping -n 2 127.0.0.1 >nul
+set /a FB_DP_WAIT+=1
+if exist "%FB_DP_OUT%" (
+    findstr /i /c:"Volume ###" "%FB_DP_OUT%" >nul 2>&1
+    if not errorlevel 1 goto :FB_DP_WAIT_DONE
+)
+tasklist /FI "IMAGENAME eq diskpart.exe" 2>nul | find /I "diskpart.exe" >nul
+if errorlevel 1 goto :FB_DP_WAIT_DONE
+if !FB_DP_WAIT! LSS 15 goto :FB_DP_WAIT_LOOP
+echo [%DATE% %TIME%] diskpart hung - killing >> "%FBLOG%" 2>nul
+taskkill /IM diskpart.exe /F >nul 2>&1
+:FB_DP_WAIT_DONE
+if exist "%FB_DP_OUT%" type "%FB_DP_OUT%" >> "%FBLOG%" 2>nul
 del "%FB_DPSCRIPT%" >nul 2>&1
+del "%FB_DP_OUT%" >nul 2>&1
+goto :eof
+
+:FB_RESCAN
+call :FB_DISKPART_TIMEOUT
 goto :eof
 
 REM mountvol lines are indented. A volume with no mount point is invisible to A-Z.
@@ -267,6 +228,8 @@ goto :eof
 :FOUND_TECH
 echo [%DATE% %TIME%] Found deploy entry point: !FBTECH! >> "%FBLOG%" 2>nul
 call :FB_PERSIST_FOR "!FBTECH!"
+REM Splash only after USB is found so it cannot hide a Snapdragon hang.
+call :FB_LAUNCH_WINPE_UI_X
 REM USB fallback if boot.wim did not contain WinPeUi (older inject / missing publish).
 for %%P in ("!FBTECH!") do set "FB_DEPLOY_DIR=%%~dpP"
 if exist "!FB_DEPLOY_DIR!Launch-FbWinPeUiEarly.cmd" (
@@ -281,6 +244,36 @@ call "!FBTECH!"
 echo [%DATE% %TIME%] TechInstall.cmd returned: !ERRORLEVEL! >> "%FBLOG%" 2>nul
 call :FB_PERSIST_FOR "!FBTECH!"
 exit /b !ERRORLEVEL!
+
+:: -- FB_PAUSE_IF_MARKED : optional debug shell when FirstBase-PAUSE.txt exists -----
+:FB_PAUSE_IF_MARKED
+set "_FB_PAUSE_WHEN=%~1"
+set "_FB_PAUSE_HIT="
+if exist "X:\FirstBase-PAUSE.txt" set "_FB_PAUSE_HIT=X:\FirstBase-PAUSE.txt"
+if not defined _FB_PAUSE_HIT (
+    for %%P in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+        if not defined _FB_PAUSE_HIT if exist "%%P:\FirstBase-PAUSE.txt" set "_FB_PAUSE_HIT=%%P:\FirstBase-PAUSE.txt"
+    )
+)
+if not defined _FB_PAUSE_HIT goto :eof
+echo [%DATE% %TIME%] FirstBase-PAUSE (!_FB_PAUSE_WHEN!) via !_FB_PAUSE_HIT! >> "%FBLOG%" 2>nul
+echo [FirstBase-PAUSE] !_FB_PAUSE_WHEN! debug shell. Log: %FBLOG%
+echo [FirstBase-PAUSE] Remove FirstBase-PAUSE.txt when done, then type exit.
+cmd.exe /k
+goto :eof
+
+:: -- FB_KILL_WINPE_UI : drop splash so a debug shell is not covered ---------------
+:FB_KILL_WINPE_UI
+taskkill /IM LoneWolf.WinPeUi.exe /F >nul 2>&1
+if exist "X:\FirstBase-WinPeUi.started" del /f /q "X:\FirstBase-WinPeUi.started" >nul 2>&1
+goto :eof
+
+:: -- FB_UI_DETAIL : update splash detail text without full deploy shell ----------
+:FB_UI_DETAIL
+set "FB_UI_STATE=X:\FirstBase-DeployUi.json"
+if not exist "!FB_UI_STATE!" goto :eof
+> "!FB_UI_STATE!" echo {"Workflow":"","Dev":false,"PayloadVersion":"","ImageBuildDate":"","PhaseLabel":"Windows installation","OverallPercent":0,"WpfHost":true,"Steps":[],"Current":0,"Detail":"%~1","Status":"running","Message":"","Spin":0,"SplashDone":false}
+goto :eof
 
 :: -- FB_LAUNCH_WINPE_UI_X : start splash from boot.wim copy on X:\ ---------------
 :FB_LAUNCH_WINPE_UI_X

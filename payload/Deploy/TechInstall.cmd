@@ -467,6 +467,10 @@ if defined FB_FLAG_PATH (
         copy /y "!FB_PAYLOAD!\LW_VERSION.json" "W:\Windows\Setup\FirstBase\LW_VERSION.json" >> "%LOG%" 2>&1
         echo [%DATE% %TIME%] Staged LW_VERSION.json to device >> "%LOG%"
     )
+    if exist "!FB_PAYLOAD!\Lonewolf.cfg" (
+        copy /y "!FB_PAYLOAD!\Lonewolf.cfg" "W:\Windows\Setup\FirstBase\Lonewolf.cfg" >> "%LOG%" 2>&1
+        echo [%DATE% %TIME%] Staged Lonewolf.cfg to device >> "%LOG%"
+    )
     if exist "!FB_PAYLOAD!\WUPayload\.dev-build" (
         copy /y "!FB_PAYLOAD!\WUPayload\.dev-build" "W:\Windows\Setup\FirstBase\.dev-build" >> "%LOG%" 2>&1
         echo [%DATE% %TIME%] Staged .dev-build marker to device ^(dev build^) >> "%LOG%"

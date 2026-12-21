@@ -1,6 +1,6 @@
 {
-    "launcherVersion":  "7.1.1",
-    "payloadVersion":  "7.1.11",
+    "launcherVersion":  "7.6.9",
+    "payloadVersion":  "7.6.25",
     "channel":  "dev",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -35,9 +35,68 @@
                  "winpeUiZipBase":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/dev/bin",
                  "manifest":  "https://raw.githubusercontent.com/joshuameadors-eng/Project-Lonewolf-Releases/dev/latest-dev.json"
              },
-    "portableSha256":  "a106971684135aaf666ca1be766a1fb1654a34e32f908ea642c9f6583ad7d495",
-    "portableSize":  73324168,
+    "portableSha256":  "52b178967c1d9f55960d101c4b9e043855988abc675107ab10e8d5e825707459",
+    "portableSize":  73333582,
     "changelog":  [
+                      {
+                          "version":  "7.6.21",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.6.21. Launcher 7.6.6; product and payload 7.6.21.",
+                                          "Fixed",
+                                          "USB stick builder",
+                                          "Quick Update and Full Rebuild leave Waiting immediately. Off-site HQ share probes no longer block the build."
+                                      ]
+                      },
+                      {
+                          "version":  "7.5.20",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.5.20. Launcher 7.5.5; product and payload 7.5.20.",
+                                          "Fixed",
+                                          "USB stick builder",
+                                          "ARM Google Drive Full Rebuild: live progress while copying the batch media cache to USB (drive-http-copy), not only during the Drive download."
+                                      ]
+                      },
+                      {
+                          "version":  "7.4.19",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.4.19. Launcher 7.4.4; product and payload 7.4.19.",
+                                          "Fixed",
+                                          "USB stick builder",
+                                          "ARM Google Drive Full Rebuild no longer stays at 0%: Drive download progress updates overall/card state, including multi-GB files when Drive omits Content-Length."
+                                      ]
+                      },
+                      {
+                          "version":  "7.3.18",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.3.18. Launcher 7.3.3; product and payload 7.3.18.",
+                                          "Changed",
+                                          "USB stick builder",
+                                          "Live progress during Google Drive media download and per-disk jobs (no longer stuck at Waiting 0%).",
+                                          "Safer install*.swm copy to FAT32; Cancel kills the full build process tree."
+                                      ]
+                      },
+                      {
+                          "version":  "7.2.17",
+                          "date":  "2026-12-17",
+                          "changes":  [
+                                          "Official release 7.2.17. Launcher 7.2.2; product and payload 7.2.17.",
+                                          "Added",
+                                          "Updates splash: Image date and Payload version badge beside the logo.",
+                                          "Destage Super Logging: detailed JSONL under Logs\\Super (destage sticks only), with fb-im Scrub Super Logs.",
+                                          "Changed",
+                                          "Splash STATUS: Restarting stays Restarting through the reboot ladder; hardware settle uses Checking hardware instead of Waiting.",
+                                          "Restart progress updates every second during patient reboot waits.",
+                                          "Iteration-cap finalize: clear Windows Update-only RebootRequired and empty WorkQueue before OOBE handoff.",
+                                          "Ship / seal: FbShipReaper ONSTART backstop; SetupComplete is not left on OEM Pro.",
+                                          "Hardware gate: Lonewolf.cfg pass/fail video lists with optional random pick.",
+                                          "Fixed",
+                                          "SuperLog no longer arms on release stamps; release seal removes Super Log files."
+                                      ]
+                      },
                       {
                           "version":  "7.1.0",
                           "date":  "2026-12-07",

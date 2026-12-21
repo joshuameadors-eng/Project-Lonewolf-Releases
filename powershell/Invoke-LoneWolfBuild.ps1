@@ -319,6 +319,10 @@ if ($DismountOnly) {
     exit 0
 }
 
+# Leave Waiting immediately. HQ/Drive prep below can take a while and must not
+# look like a stuck 0% build.
+Emit @{ event = 'progress'; disk = 0; phase = 'starting'; pct = 2; message = 'Starting...' }
+
 # Startup sweep: prior cancelled/crashed builds may have left mount dirs in %TEMP%.
 # Does not touch LWCache_* (may be a deliberate persistent EspCache for WIM builds).
 Invoke-LwTempOrphanSweep -Reason 'build-start'
@@ -513,12 +517,10 @@ $WpeOcSource = if (-not [string]::IsNullOrWhiteSpace($LocalProjectRoot) -and
     Join-Path $StagingRoot 'WinPE-OCs'
 } elseif (-not [string]::IsNullOrWhiteSpace($WpeOcRoot)) {
     $WpeOcRoot
-} elseif ($DriveHttpDirect) {
-    if (Get-Command -Name Resolve-LwWpeOcRoot -ErrorAction SilentlyContinue) {
-        Resolve-LwWpeOcRoot -ShareRoot (Get-LwHqShareRoot) -LocalOcRoot ''
-    } else {
-        ''
-    }
+} elseif ($DriveHttpDirect -or $OverlayOnly) {
+    # Do not Test-Path the HQ UNC here. Off-site that blocks for minutes with no
+    # disk phase. Drive HTTP / ADK resolution happens later with a bounded probe.
+    ''
 } else {
     Resolve-LwWpeOcRoot -ShareRoot $ShareRoot -LocalOcRoot $shareLayout.WpeOcRoot
 }
@@ -1285,7 +1287,9 @@ function Build-Cache {
             @{ Src = (Join-Path $ContentRoot 'Show-UpdateProgress.ps1');                      Dst = 'FirstBase\WUPayload\Show-UpdateProgress.ps1' },
             @{ Src = (Join-Path $ContentRoot 'FirstBaseSplashTechMenu.ps1');                  Dst = 'FirstBase\WUPayload\FirstBaseSplashTechMenu.ps1' },
             @{ Src = (Join-Path $ContentRoot 'Tools\seal_command.txt');                       Dst = 'FirstBase\WUPayload\Tools\seal_command.txt' },
-            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' }
+            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\Lonewolf.cfg' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\WUPayload\Lonewolf.cfg' }
         )
         if (-not $stageWuPayload) {
             $overlayMap = @($overlayMap | Where-Object { -not (Test-LwUpdatePayloadOverlayDest -Destination $_.Dst) })
@@ -1545,7 +1549,9 @@ function Build-IsoCache {
             @{ Src = (Join-Path $ContentRoot 'Show-UpdateProgress.ps1');                      Dst = 'FirstBase\WUPayload\Show-UpdateProgress.ps1' },
             @{ Src = (Join-Path $ContentRoot 'FirstBaseSplashTechMenu.ps1');                  Dst = 'FirstBase\WUPayload\FirstBaseSplashTechMenu.ps1' },
             @{ Src = (Join-Path $ContentRoot 'Tools\seal_command.txt');                       Dst = 'FirstBase\WUPayload\Tools\seal_command.txt' },
-            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' }
+            @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\Lonewolf.cfg' },
+            @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\WUPayload\Lonewolf.cfg' }
         )
         if (-not $stageWuPayload) {
             $overlayMap = @($overlayMap | Where-Object { -not (Test-LwUpdatePayloadOverlayDest -Destination $_.Dst) })
@@ -2525,9 +2531,34 @@ $workerDiskBlock = {
                     J @{ event='log'; disk=$DiskNumber; message=("drive-http: copying Image Ready package from batch cache '{0}' to USB" -f $DriveMediaCacheDir) }
                     JPhase 'drive-http-copy'
                     JProgress 'drive-http-copy' 0
-                    $rcCache = & robocopy.exe $DriveMediaCacheDir $dataRoot /E /R:2 /W:5 /NP /NJH /NJS /J 2>&1
-                    if ($LASTEXITCODE -ge 8) {
-                        throw ("drive-http: robocopy from batch cache failed (exit $LASTEXITCODE): $($rcCache -join '; ')")
+                    $cacheSrcBytes = (Get-ChildItem -LiteralPath $DriveMediaCacheDir -Recurse -File -ErrorAction SilentlyContinue |
+                        Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
+                    if (-not $cacheSrcBytes -or $cacheSrcBytes -le 0) { $cacheSrcBytes = 1 }
+                    # Background robocopy + byte poll so the UI is not stuck at 0% for the
+                    # multi-GB ARM package copy. /MT:1 avoids FAT32 multi-disk write stalls.
+                    $cacheRoboJob = Start-Job -ScriptBlock {
+                        param($src, $dst)
+                        & robocopy.exe $src $dst /E /R:2 /W:5 /NP /NJH /NJS /MT:1 /J
+                        $LASTEXITCODE
+                    } -ArgumentList $DriveMediaCacheDir, $dataRoot
+                    while ($cacheRoboJob.State -eq 'Running') {
+                        Start-Sleep -Seconds 2
+                        try {
+                            $dstBytes = (Get-ChildItem -LiteralPath $dataRoot -Recurse -File -ErrorAction SilentlyContinue |
+                                Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
+                            if (-not $dstBytes) { $dstBytes = 0 }
+                            if ($dstBytes -ge ($cacheSrcBytes * 0.99)) {
+                                J @{ event='progress'; disk=$DiskNumber; phase='drive-http-copy'; pct=88; flushing=$true; label='Finalizing...' }
+                            } else {
+                                $pct = [math]::Min(88, [int](100 * $dstBytes / $cacheSrcBytes))
+                                JProgress 'drive-http-copy' $pct
+                            }
+                        } catch { }
+                    }
+                    $cacheRc = Receive-Job -Job $cacheRoboJob | Select-Object -Last 1
+                    Remove-Job -Job $cacheRoboJob -Force -ErrorAction SilentlyContinue
+                    if ([int]$cacheRc -ge 8) {
+                        throw ("drive-http: robocopy from batch cache failed (exit {0})" -f $cacheRc)
                     }
                     JProgress 'drive-http-copy' 100
                 } elseif (-not [string]::IsNullOrWhiteSpace($DriveHttpLibPath) -and (Test-Path -LiteralPath $DriveHttpLibPath)) {
@@ -2540,8 +2571,12 @@ $workerDiskBlock = {
                     Invoke-LwDriveHttpMediaToVolume -DiskNumber $DiskNumber -DestRoot $dataRoot -FolderId $folderId `
                         -Arch $WorkflowType -Edition $WindowsEdition -OnJsonLine {
                         param($line)
-                        $t = [string]$line
-                        if ($t.TrimStart().StartsWith('{')) { Write-Output $t }
+                        if ([string]::IsNullOrWhiteSpace($line)) { return }
+                        $trim = $line.TrimStart()
+                        if (-not $trim.StartsWith('{')) { return }
+                        # Job output must stay on the success stream so the parent
+                        # Receive-Job loop can forward via [Console]::Out.
+                        Write-Output $trim
                     }
                 } else {
                     throw 'drive-http: batch cache missing and Drive HTTP helper not available'
@@ -2824,12 +2859,12 @@ $workerDiskBlock = {
                             Where-Object { $_.Name -match '^install(\d*)\.(swm|wim|esd)$' } |
                             Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
                         if (-not $psSrcBytes -or $psSrcBytes -le 0) { $psSrcBytes = 1 }
-                        # Robocopy the set as a nested job with /MT:3 so the three .swm files
-                        # copy in PARALLEL (multi-threaded), while the outer loop polls the
-                        # growing destination bytes to emit live wim-presplit progress.
+                        # Nested robocopy with live byte-progress. Use /MT:1 on USB FAT32:
+                        # parallel /MT plus multi-disk jobs often stalls mid-.swm with 0% CPU
+                        # (write-back deadlock). Outer loop still polls dest sizes for UI.
                         $psJob = Start-Job -ScriptBlock {
                             param($src, $dst)
-                            & robocopy.exe $src $dst 'install*.swm' 'install.wim' 'install.esd' /MT:3 /R:2 /W:5 /NP /NJH /NJS
+                            & robocopy.exe $src $dst 'install*.swm' 'install.wim' 'install.esd' /MT:1 /R:2 /W:5 /NP /NJH /NJS
                             $LASTEXITCODE
                         } -ArgumentList $lwChunkSrc, $dataSources
 
@@ -3535,6 +3570,8 @@ $workerDiskBlock = {
             @{ Src = (Join-Path $ContentRoot 'FirstBaseSplashTechMenu.ps1');                  Dst = 'FirstBase\WUPayload\FirstBaseSplashTechMenu.ps1' },
                         @{ Src = (Join-Path $ContentRoot 'Tools\seal_command.txt');                       Dst = 'FirstBase\WUPayload\Tools\seal_command.txt' },
                         @{ Src = (Join-Path $ContentRoot 'FirstBase.ico');                                Dst = 'FirstBase\FirstBase.ico' },
+                        @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\Lonewolf.cfg' },
+                        @{ Src = (Join-Path $ContentRoot 'FirstBase\Lonewolf.cfg');                       Dst = 'FirstBase\WUPayload\Lonewolf.cfg' },
                         @{ Src = (Join-Path $ContentRoot 'Deploy\Fonts\cascadiamono.ttf');                 Dst = 'FirstBase\Deploy\Fonts\cascadiamono.ttf' }
                     )
                     if (-not $stageWuPayload) {
@@ -3787,6 +3824,7 @@ $workerDiskBlock = {
                 }
             }
             if ($behind -and -not [string]::IsNullOrWhiteSpace($refreshSet)) {
+                J @{ event='log'; disk=$DiskNumber; message=("install-refresh: stick imageBuildDate={0} imageVersion={1}; staging imageBuildDate={2} imageVersion={3}" -f $stickImageBuildDate, $stickImageVersion, $refreshDate, $refreshIv) }
                 JPhase 'install-refresh'
                 JProgress 'install-refresh' 0
                 Copy-LwInstallSwmSetToVolume -SetDir $refreshSet -VolumeRoot $dataRoot -Log {
@@ -3807,6 +3845,8 @@ $workerDiskBlock = {
                 JPhase 'overlay-update'
             } elseif ($behind) {
                 J @{ event='log'; disk=$DiskNumber; message='Refreshing install image: Image Ready is newer but no install*.swm set was found locally or on Drive' }
+            } else {
+                J @{ event='log'; disk=$DiskNumber; message=("install-refresh: skipped (stick image up to date; stickDate={0} stagingDate={1})" -f $stickImageBuildDate, $refreshDate) }
             }
         }
 
@@ -3919,6 +3959,9 @@ $workerDiskBlock = {
                     $stamp.destage = $true
                     $stamp.channel = 'destage'
                     if ($DestageSkipWu) { $stamp.destageSkipWu = $true }
+                } else {
+                    # Full rewrite: never leave a prior destage flag on the stick.
+                    $stamp.channel = 'release'
                 }
                 if ($ImageInRam) { $stamp.imageInRam = $true }
                 $stamp.builtAt = (Get-Date -Format 'o')
@@ -4813,12 +4856,27 @@ try {
                 exit 1
             }
             EmitLog -Disk 0 -Msg ("drive-http: downloading Image Ready package once to batch cache '{0}'" -f $batchDriveMediaCacheDir)
+            Emit @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = 0; message = 'Downloading media from Google Drive...' }
             Invoke-LwDriveHttpMediaToDir -DestRoot $batchDriveMediaCacheDir -FolderId $folderId `
                 -Arch $wfUpper -Edition $winEdition -OnJsonLine {
                 param($line)
-                $t = [string]$line
-                if ($t.TrimStart().StartsWith('{')) { Write-Output $t }
+                if ([string]::IsNullOrWhiteSpace($line)) { return }
+                $trim = $line.TrimStart()
+                if (-not $trim.StartsWith('{')) { return }
+                try {
+                    $obj = $trim | ConvertFrom-Json -ErrorAction Stop
+                    if ($obj.event -eq 'log' -and $obj.message) {
+                        EmitLog -Disk 0 -Msg ([string]$obj.message)
+                    } elseif ($obj.event -eq 'progress' -and ($null -ne $obj.pct)) {
+                        $prog = @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = [int]$obj.pct }
+                        if ($obj.message) { $prog['message'] = [string]$obj.message }
+                        Emit $prog
+                    } elseif ($obj.event -eq 'error' -and $obj.message) {
+                        EmitError -Disk 0 -Msg ([string]$obj.message)
+                    }
+                } catch { }
             }
+            Emit @{ event = 'progress'; disk = 0; phase = 'drive-http-media'; pct = 100 }
         } else {
             EmitLog -Disk 0 -Msg ("drive-http: reusing complete batch media cache at '{0}'" -f $batchDriveMediaCacheDir)
         }
@@ -5084,14 +5142,19 @@ try {
                 $out = Receive-Job $diskJob -ErrorAction SilentlyContinue
                 foreach ($line in @($out)) {
                     $line = [string]$line
-                    if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                    if ($line.TrimStart().StartsWith('{')) {
+                        # Mirror Emit: Console.Out reaches Electron; Write-Output can be captured.
+                        [Console]::Out.WriteLine($line)
+                    }
                 }
                 if ($diskJob.State -eq 'Running') { Start-Sleep -Milliseconds 300 }
             } until ($diskJob.State -ne 'Running')
             $out = Receive-Job $diskJob -ErrorAction SilentlyContinue
             foreach ($line in @($out)) {
                 $line = [string]$line
-                if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                if ($line.TrimStart().StartsWith('{')) {
+                    [Console]::Out.WriteLine($line)
+                }
             }
             if ($diskJob.State -eq 'Completed') {
                 $succeeded.Add($diskNum)
@@ -5115,13 +5178,17 @@ try {
             $out = Receive-Job -Job $j.Job -Keep:$false -ErrorAction SilentlyContinue
             foreach ($line in @($out)) {
                 $line = [string]$line
-                if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                if ($line.TrimStart().StartsWith('{')) {
+                    [Console]::Out.WriteLine($line)
+                }
             }
             if ($j.Job.State -notin @('Running','NotStarted')) {
                 $tail = Receive-Job -Job $j.Job -ErrorAction SilentlyContinue
                 foreach ($line in @($tail)) {
                     $line = [string]$line
-                    if ($line.TrimStart().StartsWith('{')) { Write-Output $line }
+                    if ($line.TrimStart().StartsWith('{')) {
+                        [Console]::Out.WriteLine($line)
+                    }
                 }
                 if ($j.Job.State -eq 'Completed') {
                     $succeeded.Add($j.Disk)

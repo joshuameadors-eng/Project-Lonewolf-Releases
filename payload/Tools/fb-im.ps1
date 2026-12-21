@@ -142,7 +142,7 @@ if ($LaunchHost -and -not $Library) {
 # Windows PowerShell 5.1 (ErrorActionPreference is optimized).
 Set-Variable -Name ErrorActionPreference -Value SilentlyContinue -Scope Script
 
-$FbImVersion = '2.0.49'
+$FbImVersion = '2.0.50'
 
 function Initialize-FbImWpf {
     # Must run BEFORE Show-FbImWindow is invoked. Parameter binding resolves
@@ -313,6 +313,20 @@ function Get-FbImBuildIdentity {
 }
 
 $FbBuild = Get-FbImBuildIdentity
+if (-not (Get-Command -Name Clear-FbSuperLogs -ErrorAction SilentlyContinue)) {
+    $fbImSuperId = $null
+    $fbImSuperCands = @('C:\Windows\Setup\FirstBase\FirstBaseBuildIdentity.ps1')
+    try {
+        if ($PSScriptRoot) {
+            $fbImParent = Split-Path -Path $PSScriptRoot -Parent
+            if ($fbImParent) { $fbImSuperCands = @((Join-Path $fbImParent 'FirstBaseBuildIdentity.ps1')) + $fbImSuperCands }
+        }
+    } catch {}
+    foreach ($cand in $fbImSuperCands) {
+        if ($cand -and (Test-Path -LiteralPath $cand)) { $fbImSuperId = $cand; break }
+    }
+    if ($fbImSuperId) { try { . $fbImSuperId } catch {} }
+}
 
 # =============================================================================
 # STATE PROBES
@@ -3323,8 +3337,14 @@ function Show-FbImWindow {
           </StackPanel>
           <TextBlock Text="Logs" FontSize="11" Foreground="#FF6B8CB0"
                      FontWeight="SemiBold" Margin="0,8,0,6"/>
+          <WrapPanel>
           <Button Name="BtnOpenLogs" Content="Open logs" Style="{StaticResource PrimaryBtn}"
-                  HorizontalAlignment="Left" MinHeight="34" MinWidth="140" Margin="0,0,8,0"/>
+                  HorizontalAlignment="Left" MinHeight="34" MinWidth="140" Margin="0,0,8,8"/>
+          <Button Name="BtnScrubSuperLogs" Content="Scrub Super Logs" Style="{StaticResource QuietBtn}"
+                  HorizontalAlignment="Left" MinHeight="34" MinWidth="140" Margin="0,0,8,8"
+                  Visibility="Collapsed"
+                  ToolTip="Delete destage Super Logs only. Windows Update logs stay on the device."/>
+          </WrapPanel>
       </StackPanel>
       </Border>
 
@@ -3486,6 +3506,7 @@ function Show-FbImWindow {
     $btnStartHardwareGate = & $find 'BtnStartHardwareGate'
     $btnCollect     = & $find 'BtnCollect'
     $btnOpenLogs    = & $find 'BtnOpenLogs'
+    $btnScrubSuper  = & $find 'BtnScrubSuperLogs'
     $btnLogsBack    = & $find 'BtnLogsBack'
     $logsSavedConfirm = & $find 'LogsSavedConfirm'
     $btnChooseDump  = & $find 'BtnChooseDumpFolder'
@@ -4690,6 +4711,23 @@ function Show-FbImWindow {
                 $ui = $script:FbImUi
                 if ($ui -and $ui.NotesPanel) { $ui.NotesPanel.Visibility = 'Visible' }
                 try { if ($ui -and $ui.NotesBox) { [void]$ui.NotesBox.Focus() } } catch {}
+            } catch {}
+        })
+    }
+    if ($btnScrubSuper) {
+        $showSuperScrub = $false
+        try { if ($FbBuild -and $FbBuild.Destage) { $showSuperScrub = $true } } catch {}
+        if ($showSuperScrub) { $btnScrubSuper.Visibility = 'Visible' }
+        $script:FbImUi.BtnScrubSuperLogs = $btnScrubSuper
+        $script:FbImUi.ActionMessage = $actionMessage
+        $btnScrubSuper.Add_Click({
+            try {
+                $removed = 0
+                if (Get-Command -Name Clear-FbSuperLogs -ErrorAction SilentlyContinue) {
+                    $removed = [int](Clear-FbSuperLogs)
+                }
+                $note = ('Removed {0} Super Log file(s).' -f $removed)
+                try { Set-FbImActionMessageUi -Text $note -Color '#FF22D3EE' } catch {}
             } catch {}
         })
     }

@@ -608,6 +608,7 @@ function Invoke-FbWuScan {
     )
 
     $osRelease = Get-FbOsReleaseIdentity
+    $scanStarted = Get-Date
     $osId = Get-FbOsVersionIdentity
     $imageVersion = ''
     $stampedInstallLcuKb = ''
@@ -973,6 +974,14 @@ function Invoke-FbWuScan {
                 Write-FbLog ("Scan-time hide feature upgrade: Title='{0}' KB={1} Id={2} HideOk={3} (OS build={4} DisplayVersion={5} CurrentFeature={6})" -f $h.Title, $h.KB, $h.UpdateId, $h.HideOk, $h.CurrentBuild, $h.DisplayVersion, $h.CurrentFeature) 'WARN'
             } catch {}
         }
+        try {
+            $elapsedMs = 0
+            try { $elapsedMs = [int]((Get-Date) - $scanStarted).TotalMilliseconds } catch { $elapsedMs = 0 }
+            Write-FbSuperLog -Category 'wu-scan' -Message 'WU scan finished' -Data @{
+                count = @($rows).Count
+                elapsedMs = $elapsedMs
+            }
+        } catch {}
         return @($rows)
     } finally {
         Remove-Job -Job $job -Force -ErrorAction SilentlyContinue | Out-Null
@@ -1629,6 +1638,7 @@ function Invoke-FbWuInstallOneUpdateWithTimeout {
         if (-not $finished) {
             try { $ps.Stop() } catch {}
             try { Write-FbLog ("Per-update Install TIMED OUT after {0}s: '{1}' ({2}). Soft-skip this boot. TrustedInstaller not stopped." -f $TimeoutSec, $logTitle, $UpdateId) 'WARN' } catch {}
+            try { Write-FbSuperLog -Category 'wu-install' -Message 'install timeout' -Level 'WARN' -Data @{ title = $logTitle; updateId = $UpdateId; timeoutSec = $TimeoutSec; hresult = '0x80070102'; resultCode = 5 } } catch {}
             if ($null -eq $script:FbInstallTimedOutThisBoot) { $script:FbInstallTimedOutThisBoot = @{} }
             $script:FbInstallTimedOutThisBoot[$UpdateId] = $true
             return [pscustomobject]@{ TimedOut = $true; ResultCode = 5; HResult = [int]0x80070102; RebootRequired = $false }
@@ -1642,8 +1652,18 @@ function Invoke-FbWuInstallOneUpdateWithTimeout {
             } catch {}
         }
         if ($null -eq $map) {
+            try { Write-FbSuperLog -Category 'wu-install' -Message 'install empty result' -Level 'WARN' -Data @{ title = $logTitle; updateId = $UpdateId; resultCode = 4; hresult = '0x00000000' } } catch {}
             return [pscustomobject]@{ TimedOut = $false; ResultCode = 4; HResult = 0; RebootRequired = $false }
         }
+        try {
+            Write-FbSuperLog -Category 'wu-install' -Message 'install finished' -Data @{
+                title = $logTitle
+                updateId = $UpdateId
+                resultCode = [int]$map.Rc
+                hresult = ('0x{0:X8}' -f ([int]$map.Hr -band 0xFFFFFFFF))
+                rebootRequired = [bool]$map.Reboot
+            }
+        } catch {}
         return [pscustomobject]@{
             TimedOut       = $false
             ResultCode     = [int]$map.Rc
@@ -1718,6 +1738,7 @@ function Invoke-FbWuDownloadBucketWithTimeout {
         if (-not $finished) {
             try { $ps.Stop() } catch {}
             try { Write-FbLog ("Per-bucket Download TIMED OUT after {0}s: first='{1}' count={2}. Soft-skip undownloaded this boot; continue to Install for anything already staged. TrustedInstaller not stopped." -f $TimeoutSec, $logTitle, @($UpdateIds).Count) 'WARN' } catch {}
+            try { Write-FbSuperLog -Category 'wu-download' -Message 'download timeout' -Level 'WARN' -Data @{ title = $logTitle; count = @($UpdateIds).Count; timeoutSec = $TimeoutSec; hresult = '0x80070102'; resultCode = 5 } } catch {}
             # Dispose can wait for Download() to return. Leave the runspace
             # referenced and do not Dispose it on the caller thread.
             if ($null -eq $script:FbWuAbandonedDownloads) {
@@ -1737,8 +1758,17 @@ function Invoke-FbWuDownloadBucketWithTimeout {
             } catch {}
         }
         if ($null -eq $map) {
+            try { Write-FbSuperLog -Category 'wu-download' -Message 'download empty result' -Level 'WARN' -Data @{ title = $logTitle; count = @($UpdateIds).Count; resultCode = 4; hresult = '0x00000000' } } catch {}
             return [pscustomobject]@{ TimedOut = $false; ResultCode = 4; HResult = 0 }
         }
+        try {
+            Write-FbSuperLog -Category 'wu-download' -Message 'download finished' -Data @{
+                title = $logTitle
+                count = @($UpdateIds).Count
+                resultCode = [int]$map.Rc
+                hresult = ('0x{0:X8}' -f ([int]$map.Hr -band 0xFFFFFFFF))
+            }
+        } catch {}
         return [pscustomobject]@{
             TimedOut   = $false
             ResultCode = [int]$map.Rc

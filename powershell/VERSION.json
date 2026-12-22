@@ -1,7 +1,7 @@
 {
     "_comment": "Product/payload version (version and payloadVersion) is independent of launcherVersion. npm start destage staging product version (chips, image dates, changelog, arch enablement) always comes from this file. Changelog entries are only for official RELEASE/MAJOR cuts pushed to the public main release feed (not per-DEV destage bumps). Packaged Dev and production changelog/update feeds use public GitHub latest.json (main) or latest-dev.json (packaged Dev). The ISO share and Drive VERSION.json must not host launcher exe, payload zip, or live version overlay.",
-    "version": "7.7.25",
-    "payloadVersion": "7.7.25",
+    "version": "7.8.26",
+    "payloadVersion": "7.8.26",
     "launcherVersion": "7.7.9",
     "launcherExeName": "LoneWolf-Launcher.exe",
     "dev": {
@@ -25,6 +25,17 @@
         }
     },
     "changelog": [
+        {
+            "version": "7.8.26",
+            "date": "2026-12-22",
+            "changes": [
+                "Official release 7.8.26. Launcher 7.7.9; product and payload 7.8.26.",
+                "Added",
+                "Windows Update splash",
+                "Seal eject-style screen when sealing so operators can leave the device.",
+                "IMAGE and PAYLOAD identity markers on the splash from stick or local version data."
+            ]
+        },
         {
             "version": "7.7.25",
             "date": "2026-12-21",

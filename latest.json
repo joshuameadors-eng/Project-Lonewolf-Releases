@@ -1,6 +1,6 @@
 {
     "launcherVersion":  "7.7.9",
-    "payloadVersion":  "7.7.25",
+    "payloadVersion":  "7.8.26",
     "channel":  "release",
     "source":  "github-public-source",
     "latestReleaseUrl":  "https://github.com/joshuameadors-eng/Project-Lonewolf-Releases/releases/latest",
@@ -38,6 +38,17 @@
     "portableSha256":  "9ac8fe32faf413b97b38f74f4369d4293cc8298f7baf54147f391710ec8c1b1a",
     "portableSize":  73262629,
     "changelog":  [
+                      {
+                          "version":  "7.8.26",
+                          "date":  "2026-12-22",
+                          "changes":  [
+                                          "Official release 7.8.26. Launcher 7.7.9; product and payload 7.8.26.",
+                                          "Added",
+                                          "Windows Update splash",
+                                          "Seal eject-style screen when sealing so operators can leave the device.",
+                                          "IMAGE and PAYLOAD identity markers on the splash from stick or local version data."
+                                      ]
+                      },
                       {
                           "version":  "7.7.25",
                           "date":  "2026-12-21",

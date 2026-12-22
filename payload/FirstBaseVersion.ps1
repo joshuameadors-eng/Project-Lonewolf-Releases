@@ -76,7 +76,9 @@ $FirstBaseScriptVersion = @{
 
 
 
-    'Show-UpdateProgress.ps1'          = '3.0.50'
+    'Show-UpdateProgress.ps1'          = '3.0.51'
+
+    'FirstBaseSplashController.ps1'    = '1.0.0'
 
 
 
